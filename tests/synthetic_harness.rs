@@ -874,7 +874,7 @@ fn dashboard_serves_ui_enforces_csrf_and_scans_via_api() {
     // 2. GET /api/status returns valid JSON counters.
     let st = send_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(st.starts_with("HTTP/1.1 200 OK"));
-    assert!(st.contains("\"version\":\"1.0.0\""));
+    assert!(st.contains("\"version\":\"1.1.0\""));
 
     // 3. POST /api/scan without CSRF token MUST be rejected (403).
     let body = sample.to_string_lossy();

@@ -24,7 +24,7 @@ pub use behavior::{
     ProcessInfo,
 };
 pub use cache::{ScanCache, RULES_VERSION};
-pub use dashboard::{start_dashboard, DashboardHandle, EventHub};
+pub use dashboard::{start_dashboard, start_dashboard_with_stores, DashboardHandle, EventHub};
 pub use etw::{
     audit_scheduled_tasks, default_tasks_dir, evaluate_powershell_scriptblock,
     parse_scheduled_task_xml, start_etw_sensor, EtwSensorHandle, ScheduledTaskAudit,

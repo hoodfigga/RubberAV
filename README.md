@@ -146,4 +146,7 @@ Application icon and branding assets are stored in `assets/`:
 
 ## License
 
-MIT License. See `LICENSE`.
+Rubber is dual-licensed:
+
+- Open-source use: GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE). Any modified version or derivative work (including network/hosted deployments) must also be released under AGPL-3.0.
+- Commercial licensing: Commercial distribution, closed-source embedding, or paid resale requires a separate commercial license from the copyright holder.

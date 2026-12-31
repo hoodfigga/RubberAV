@@ -86,6 +86,9 @@ pub struct DashboardContext {
     pub vault_dir: PathBuf,
     pub exclusions_path: PathBuf,
     pub backup_dir: PathBuf,
+    /// Shared already-open stores avoid Windows `redb` exclusive-lock conflicts while `protect` runs.
+    pub shared_vault: Option<Arc<QuarantineVault>>,
+    pub shared_backup: Option<Arc<BackupVault>>,
     pub hub: Arc<EventHub>,
     pub csrf_token: String,
 }
@@ -131,6 +134,29 @@ pub fn start_dashboard(
     backup_dir: PathBuf,
     hub: Arc<EventHub>,
 ) -> Result<DashboardHandle, String> {
+    start_dashboard_with_stores(
+        port,
+        engine,
+        vault_dir,
+        exclusions_path,
+        backup_dir,
+        None,
+        None,
+        hub,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_dashboard_with_stores(
+    port: u16,
+    engine: Arc<ScanEngine>,
+    vault_dir: PathBuf,
+    exclusions_path: PathBuf,
+    backup_dir: PathBuf,
+    shared_vault: Option<Arc<QuarantineVault>>,
+    shared_backup: Option<Arc<BackupVault>>,
+    hub: Arc<EventHub>,
+) -> Result<DashboardHandle, String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("Failed to bind 127.0.0.1:{port}: {e}"))?;
     listener
@@ -146,6 +172,8 @@ pub fn start_dashboard(
         vault_dir,
         exclusions_path,
         backup_dir,
+        shared_vault,
+        shared_backup,
         hub,
         csrf_token: csrf_token.clone(),
     });
@@ -237,7 +265,7 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
             write_http(&mut stream, "200 OK", "application/json", &body);
         }
         ("GET", "/api/quarantine") => {
-            let body = build_quarantine_json(&ctx.vault_dir);
+            let body = build_quarantine_json(ctx);
             write_http(&mut stream, "200 OK", "application/json", &body);
         }
         ("GET", "/api/exclusions") => {
@@ -299,10 +327,13 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
         }
         ("POST", "/api/quarantine/restore") => {
             let id = body.trim();
-            let res = QuarantineVault::open(&ctx.vault_dir).and_then(|v| {
-                let excl = ExclusionStore::open(&ctx.exclusions_path).ok();
-                v.restore(id, None, false, excl.as_ref(), true)
-            });
+            let excl = ExclusionStore::open(&ctx.exclusions_path).ok();
+            let res = if let Some(ref qv) = ctx.shared_vault {
+                qv.restore(id, None, false, excl.as_ref(), true)
+            } else {
+                QuarantineVault::open(&ctx.vault_dir)
+                    .and_then(|v| v.restore(id, None, false, excl.as_ref(), true))
+            };
             match res {
                 Ok((dest, _)) => {
                     ctx.hub.push_event(
@@ -325,7 +356,12 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
         }
         ("POST", "/api/quarantine/delete") => {
             let id = body.trim();
-            match QuarantineVault::open(&ctx.vault_dir).and_then(|v| v.delete(id)) {
+            let res = if let Some(ref qv) = ctx.shared_vault {
+                qv.delete(id)
+            } else {
+                QuarantineVault::open(&ctx.vault_dir).and_then(|v| v.delete(id))
+            };
+            match res {
                 Ok(true) => {
                     ctx.hub.push_event(
                         "quarantine",
@@ -361,10 +397,14 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
 }
 
 fn build_status_json(ctx: &DashboardContext) -> String {
-    let q_count = QuarantineVault::open(&ctx.vault_dir)
-        .and_then(|v| v.list())
-        .map(|l| l.len())
-        .unwrap_or(0);
+    let q_count = if let Some(ref qv) = ctx.shared_vault {
+        qv.list().map(|l| l.len()).unwrap_or(0)
+    } else {
+        QuarantineVault::open(&ctx.vault_dir)
+            .and_then(|v| v.list())
+            .map(|l| l.len())
+            .unwrap_or(0)
+    };
     let e_count = if ctx.exclusions_path.exists() {
         ExclusionStore::open(&ctx.exclusions_path)
             .and_then(|s| s.list())
@@ -373,7 +413,9 @@ fn build_status_json(ctx: &DashboardContext) -> String {
     } else {
         0
     };
-    let b_count = if ctx.backup_dir.join("recovery.redb").exists() {
+    let b_count = if let Some(ref bv) = ctx.shared_backup {
+        bv.list().map(|l| l.len()).unwrap_or(0)
+    } else if ctx.backup_dir.join("recovery.redb").exists() {
         BackupVault::open(&ctx.backup_dir)
             .and_then(|b| b.list())
             .map(|l| l.len())
@@ -383,7 +425,7 @@ fn build_status_json(ctx: &DashboardContext) -> String {
     };
 
     let mut out = format!(
-        "{{\"version\":\"1.0.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{},\"exclusions_count\":{},\"backup_count\":{},\"events\":[",
+        "{{\"version\":\"1.1.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{},\"exclusions_count\":{},\"backup_count\":{},\"events\":[",
         ctx.hub.files_scanned.load(Ordering::Relaxed),
         ctx.hub.threats_detected.load(Ordering::Relaxed),
         ctx.hub.files_quarantined.load(Ordering::Relaxed),
@@ -404,10 +446,14 @@ fn build_status_json(ctx: &DashboardContext) -> String {
     out
 }
 
-fn build_quarantine_json(vault_dir: &Path) -> String {
-    let items = QuarantineVault::open(vault_dir)
-        .and_then(|v| v.list())
-        .unwrap_or_default();
+fn build_quarantine_json(ctx: &DashboardContext) -> String {
+    let items = if let Some(ref qv) = ctx.shared_vault {
+        qv.list().unwrap_or_default()
+    } else {
+        QuarantineVault::open(&ctx.vault_dir)
+            .and_then(|v| v.list())
+            .unwrap_or_default()
+    };
     let mut out = String::from("{\"items\":[");
     for (i, rec) in items.iter().enumerate() {
         if i > 0 {
@@ -512,7 +558,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Rubber Antivirus <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.0.0 &middot; Localhost Console</span></h1>
+  <h1>Rubber Antivirus <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.1.0 &middot; Localhost Console</span></h1>
   <span class="pill" id="liveBadge">SHIELD ONLINE</span>
 </header>
 

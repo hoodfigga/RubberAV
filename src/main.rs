@@ -12,7 +12,8 @@ use rubber::{
     evaluate_connection, evaluate_persistence_entry, evaluate_process, generate_rule_keypair,
     harden_directory_acl, install_service, load_rules_dir, query_service_status,
     run_as_windows_service, sign_rules_file, snapshot_processes, snapshot_tcp_connections,
-    start_dashboard, start_etw_sensor, start_service, stop_service, uninstall_service,
+    start_dashboard, start_dashboard_with_stores, start_etw_sensor, start_service, stop_service,
+    uninstall_service,
     verify_or_seal_binary_integrity, verify_rules_file, BackupVault, BehaviorConfig,
     BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus, LoadedRulePack,
     PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard, RealtimeShield,
@@ -701,7 +702,7 @@ fn run_protect(args: &[String]) -> ExitCode {
         scan_cfg,
         watch_cfg,
         cache,
-        vault,
+        vault.clone(),
         move |ev| match ev {
             ShieldEvent::Scanned {
                 verdict,
@@ -832,7 +833,7 @@ fn run_protect(args: &[String]) -> ExitCode {
     rw_cfg.protected_dirs = ransom_dirs.clone();
     rw_cfg.auto_rollback = auto_rollback;
     rw_cfg.freeze_offenders = freeze_offenders;
-    let rw_handle = if !ransom_dirs.is_empty() {
+    let (rw_handle, shared_backup) = if !ransom_dirs.is_empty() {
         match RansomwareGuard::start(rw_cfg, move |alert| {
             hub_rw.ransomware_alerts.fetch_add(1, Ordering::Relaxed);
             hub_rw
@@ -857,24 +858,26 @@ fn run_protect(args: &[String]) -> ExitCode {
                 );
             }
         }) {
-            Ok((h, _)) => Some(h),
+            Ok((h, bv)) => (Some(h), Some(bv)),
             Err(e) => {
                 eprintln!("Warning: Ransomware Guard disabled ({e})");
-                None
+                (None, None)
             }
         }
     } else {
-        None
+        (None, None)
     };
 
-    // 5. Optional Localhost Dashboard.
+    // 5. Optional Localhost Dashboard (shares open redb vault handles to avoid Windows lock conflict).
     let ui_handle = if let Some(port) = ui_port {
-        match start_dashboard(
+        match start_dashboard_with_stores(
             port,
             Arc::clone(&engine),
             vault_dir,
             exclusions_path,
             backup_dir,
+            vault.clone(),
+            shared_backup,
             Arc::clone(&hub),
         ) {
             Ok(h) => {
