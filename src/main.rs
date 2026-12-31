@@ -42,33 +42,37 @@ type CmdResult = Result<ExitCode, CmdErr>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    if args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
         print_usage();
         return ExitCode::SUCCESS;
     }
 
-    let rest = &args[1..];
-    let res: CmdResult = match args[0].as_str() {
-        "app" | "gui" => run_desktop_app(rest),
-        "protect" => run_protect(rest),
-        "scan" => run_scan(rest),
-        "watch" => run_watch(rest),
-        "monitor" => run_monitor(rest),
-        "ps" => run_ps_audit(rest),
-        "memscan" => run_memscan(rest),
-        "net" => run_net_audit(rest),
-        "wfp" => run_wfp(rest),
-        "sysmon" => run_sysmon(rest),
-        "tasks" => run_tasks_audit(rest),
-        "rules" => run_rules(rest),
-        "service" => run_service(rest),
-        "quarantine" => run_quarantine(rest),
-        "recover" => run_recover(rest),
-        "exclude" => run_exclude(rest),
-        "ui" => run_ui(rest),
-        "doctor" => run_doctor(rest),
-        "selftest" => Ok(run_selftest()),
-        other => {
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let res: CmdResult = match args.first().map(String::as_str) {
+        None => run_desktop_app(&[]),
+        Some("app" | "gui") => run_desktop_app(rest),
+        Some("protect") => run_protect(rest),
+        Some("scan") => run_scan(rest),
+        Some("watch") => run_watch(rest),
+        Some("monitor") => run_monitor(rest),
+        Some("ps") => run_ps_audit(rest),
+        Some("memscan") => run_memscan(rest),
+        Some("net") => run_net_audit(rest),
+        Some("wfp") => run_wfp(rest),
+        Some("sysmon") => run_sysmon(rest),
+        Some("tasks") => run_tasks_audit(rest),
+        Some("rules") => run_rules(rest),
+        Some("service") => run_service(rest),
+        Some("quarantine") => run_quarantine(rest),
+        Some("recover") => run_recover(rest),
+        Some("exclude") => run_exclude(rest),
+        Some("ui") => run_ui(rest),
+        Some("doctor") => run_doctor(rest),
+        Some("selftest") => Ok(run_selftest()),
+        Some(other) => {
             eprintln!("Unknown subcommand '{other}'.");
             print_usage();
             return ExitCode::from(2);
@@ -92,7 +96,7 @@ fn print_usage() {
     println!(
         "RubberAV v1.4.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
-           rubber app [--arm] [--show]  (launch desktop app in system tray; --show opens window immediately)\n  \
+           rubber [app] [--arm] [--show]  (default when double-clicked: launch in system tray; --show opens window immediately)\n  \
            rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--wfp-block] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
            rubber scan <path> [--quarantine] [--rules <dir>] [--pubkey <file>] [--json] [--all]\n                     [--threads N] [--max-depth N] [--no-archives] [--cache <path> | --no-cache]\n                     [--no-verify] [--vault <dir>] [--exclusions <path>]\n  \
            rubber watch [dir1 dir2 ...] [--quarantine] [--debounce-ms N] [--no-recursive] [--json] [--all]\n  \

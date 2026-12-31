@@ -182,14 +182,19 @@ pub fn launch_desktop_app(
     }
     let self_prot = enable_process_self_protection();
     let icon = egui::IconData { rgba: ICON_64_RGBA.to_vec(), width: 64, height: 64 };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RubberAV v1.4.0")
+        .with_inner_size([1240.0, 790.0])
+        .with_min_inner_size([960.0, 640.0])
+        .with_visible(start_visible)
+        .with_icon(Arc::new(icon));
+    if !start_visible {
+        // Park off-screen until opened from the tray so eframe's frame-0 show never flashes.
+        viewport = viewport.with_position([-32000.0, -32000.0]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RubberAV v1.4.0")
-            .with_inner_size([1240.0, 790.0])
-            .with_min_inner_size([960.0, 640.0])
-            .with_visible(start_visible)
-            .with_icon(Arc::new(icon)),
-        centered: true,
+        viewport,
+        centered: start_visible,
         ..Default::default()
     };
     eframe::run_native(
@@ -529,17 +534,6 @@ impl RubberApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                TrayCmd::ToggleArm => {
-                    self.pending_initial_hide_frames = 0;
-                    if self.shields.is_some() {
-                        self.disarm_protection();
-                    } else {
-                        self.arm_protection();
-                    }
-                }
-                TrayCmd::Quit => {
-                    self.request_clean_quit(ctx);
-                }
             }
         }
     }
@@ -856,7 +850,7 @@ impl eframe::App for RubberApp {
         }
 
         // Red Close (`X`) button minimizes cleanly to the system tray instead of killing protection;
-        // only explicit `Quit RubberAV` (tray menu / System tab) or Windows shutdown sets `quit_flag`.
+        // only explicit `Quit RubberAV` (System tab) or Windows shutdown sets `quit_flag`.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_flag.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2235,8 +2229,6 @@ pub fn pick_file_dialog(_title: &str) -> Option<PathBuf> { None }
 #[derive(Debug, Clone, Copy)]
 enum TrayCmd {
     Show,
-    ToggleArm,
-    Quit,
 }
 
 #[cfg(windows)]
@@ -2286,12 +2278,24 @@ fn hide_main_window() {
 
 #[cfg(windows)]
 fn show_main_window() {
+    use std::mem::zeroed;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        GetSystemMetrics, GetWindowRect, SetForegroundWindow, SetWindowPos, ShowWindow,
+        SM_CXSCREEN, SM_CYSCREEN, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
     };
     let h = find_rubber_main_hwnd();
     if !h.is_null() {
         unsafe {
+            let mut r: RECT = zeroed();
+            if GetWindowRect(h, &mut r) != 0 && (r.left < -10000 || r.top < -10000) {
+                let w = (r.right - r.left).max(960);
+                let ht = (r.bottom - r.top).max(640);
+                let cx = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2).max(40);
+                let cy = ((GetSystemMetrics(SM_CYSCREEN) - ht) / 2).max(40);
+                SetWindowPos(h, null_mut(), cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+            }
             ShowWindow(h, SW_SHOW);
             ShowWindow(h, SW_RESTORE);
             SetForegroundWindow(h);
@@ -2580,7 +2584,7 @@ unsafe extern "system" fn tray_wnd_proc(
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
         GetCursorPos, PostMessageW, PostQuitMessage, SetForegroundWindow, TrackPopupMenu,
-        MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
+        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
         WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
     };
 
@@ -2600,15 +2604,9 @@ unsafe extern "system" fn tray_wnd_proc(
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 let menu = unsafe { CreatePopupMenu() };
                 if !menu.is_null() {
-                    let armed = state.armed.load(Ordering::Relaxed);
                     let open_w = to_wide_str("Open RubberAV");
-                    let arm_w = to_wide_str(if armed { "Disarm Protection" } else { "Arm Protection" });
-                    let quit_w = to_wide_str("Quit RubberAV");
                     unsafe {
                         AppendMenuW(menu, MF_STRING, 1001, open_w.as_ptr());
-                        AppendMenuW(menu, MF_STRING, 1002, arm_w.as_ptr());
-                        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                        AppendMenuW(menu, MF_STRING, 1003, quit_w.as_ptr());
                         SetForegroundWindow(hwnd);
                         let mut pt: POINT = zeroed();
                         GetCursorPos(&mut pt);
@@ -2623,36 +2621,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         );
                         PostMessageW(hwnd, WM_NULL, 0, 0);
                         DestroyMenu(menu);
-                        match cmd {
-                            1001 => {
-                                let _ = state.tx.send(TrayCmd::Show);
-                                show_main_window();
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                                state.ctx.request_repaint();
-                            }
-                            1002 => {
-                                let _ = state.tx.send(TrayCmd::ToggleArm);
-                                show_main_window();
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                                state.ctx.request_repaint();
-                            }
-                            1003 => {
-                                state.quit.store(true, Ordering::SeqCst);
-                                let _ = state.tx.send(TrayCmd::Quit);
-                                let nid = build_nid(hwnd, state.hicon, armed, None);
-                                Shell_NotifyIconW(NIM_DELETE, &nid);
-                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                state.ctx.request_repaint();
-                                // Safety fallback if viewport is hidden and winit skips close pump.
-                                thread::spawn(|| {
-                                    thread::sleep(Duration::from_millis(600));
-                                    std::process::exit(0);
-                                });
-                            }
-                            _ => {}
+                        if cmd == 1001 {
+                            let _ = state.tx.send(TrayCmd::Show);
+                            show_main_window();
+                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            state.ctx.request_repaint();
                         }
                     }
                 }
@@ -2675,7 +2650,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 hwnd,
                 state.hicon,
                 state.armed.load(Ordering::Relaxed),
-                Some(("RubberAV Minimized", "Still running in the system tray. Right-click the shield icon to quit.")),
+                Some(("RubberAV Minimized", "Still running in the system tray. Click the shield icon to open.")),
             );
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             return Some(0);
