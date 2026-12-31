@@ -2,12 +2,95 @@
 //! Supports `status` (non-admin), `install`, `uninstall`, `start`, `stop` (requires Admin),
 //! and `run` (invoked by Windows SCM via `StartServiceCtrlDispatcherW`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::util::{ensure_safe_local_mutation_path, to_wide_str as to_wide};
+use crate::util::{ensure_safe_local_mutation_path, to_wide_str as to_wide, write_atomic_safe};
 
 pub const SERVICE_NAME: &str = "RubberAV";
 pub const SERVICE_DISPLAY_NAME: &str = "RubberAV Antivirus Protection";
+
+/// Machine-wide private data directory for the `LOCAL SYSTEM` Windows Service (`C:\ProgramData\RubberAV`).
+pub fn service_data_dir() -> PathBuf {
+    std::env::var("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+        .join("RubberAV")
+}
+
+/// Read-only-for-users telemetry directory (`C:\ProgramData\RubberAV-Status`).
+pub fn service_status_dir() -> PathBuf {
+    std::env::var("PROGRAMDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+        .join("RubberAV-Status")
+}
+
+pub fn service_status_path() -> PathBuf {
+    service_status_dir().join("status.txt")
+}
+
+/// Compact runtime heartbeat written periodically by the `LOCAL SYSTEM` service and read by the tray UI.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ServiceRuntimeStatus {
+    pub updated_at: u64,
+    pub pid: u32,
+    pub files_scanned: u64,
+    pub threats_detected: u64,
+    pub files_quarantined: u64,
+    pub behavior_alerts: u64,
+    pub ransomware_alerts: u64,
+    pub files_restored: u64,
+    pub etw_active: bool,
+    pub wfp_rules: usize,
+    pub watched_dirs: usize,
+    pub ransom_dirs: usize,
+}
+
+impl ServiceRuntimeStatus {
+    pub fn serialize(&self) -> String {
+        format!(
+            "updated_at={}\npid={}\nfiles_scanned={}\nthreats_detected={}\nfiles_quarantined={}\nbehavior_alerts={}\nransomware_alerts={}\nfiles_restored={}\netw_active={}\nwfp_rules={}\nwatched_dirs={}\nransom_dirs={}\n",
+            self.updated_at, self.pid, self.files_scanned, self.threats_detected,
+            self.files_quarantined, self.behavior_alerts, self.ransomware_alerts,
+            self.files_restored, usize::from(self.etw_active), self.wfp_rules,
+            self.watched_dirs, self.ransom_dirs,
+        )
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut s = Self::default();
+        let mut seen = false;
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "updated_at" => { s.updated_at = v.parse().ok()?; seen = true; }
+                "pid" => s.pid = v.parse().unwrap_or(0),
+                "files_scanned" => s.files_scanned = v.parse().unwrap_or(0),
+                "threats_detected" => s.threats_detected = v.parse().unwrap_or(0),
+                "files_quarantined" => s.files_quarantined = v.parse().unwrap_or(0),
+                "behavior_alerts" => s.behavior_alerts = v.parse().unwrap_or(0),
+                "ransomware_alerts" => s.ransomware_alerts = v.parse().unwrap_or(0),
+                "files_restored" => s.files_restored = v.parse().unwrap_or(0),
+                "etw_active" => s.etw_active = v == "1" || v.eq_ignore_ascii_case("true"),
+                "wfp_rules" => s.wfp_rules = v.parse().unwrap_or(0),
+                "watched_dirs" => s.watched_dirs = v.parse().unwrap_or(0),
+                "ransom_dirs" => s.ransom_dirs = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        seen.then_some(s)
+    }
+
+    pub fn write_to(&self, path: &Path) -> Result<(), String> {
+        write_atomic_safe(path, self.serialize().as_bytes(), "svcst", true)
+    }
+
+    pub fn read_from(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        Self::parse(&text)
+    }
+}
 
 /// Validates an executable path before passing it into SCM `CreateServiceW(lpBinaryPathName)`.
 /// Rejects relative, UNC/device, non-existent, symlinked, or quote/control-character paths.
@@ -106,13 +189,15 @@ pub fn query_service_status() -> Result<ServiceStateInfo, String> {
 pub fn install_service(exe_path: &Path) -> Result<(), String> {
     validate_service_binary_path(exe_path)?;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_EXISTS,
+    };
     use windows_sys::Win32::System::Services::{
-        ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, OpenSCManagerW,
-        SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
-        SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
-        SERVICE_WIN32_OWN_PROCESS,
+        ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, CreateServiceW,
+        OpenSCManagerW, OpenServiceW, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_NO_CHANGE, SERVICE_WIN32_OWN_PROCESS,
     };
 
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE) };
@@ -129,7 +214,7 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
     let disp_w = to_wide(SERVICE_DISPLAY_NAME);
     let bin_w = to_wide(&bin_cmd);
 
-    let svc = unsafe {
+    let mut svc = unsafe {
         CreateServiceW(
             scm,
             name_w.as_ptr(),
@@ -148,8 +233,42 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
     };
     if svc.is_null() {
         let err = unsafe { GetLastError() };
-        unsafe { CloseServiceHandle(scm) };
-        return Err(format!("CreateServiceW failed (Win32 error {err})"));
+        if err == ERROR_SERVICE_EXISTS {
+            // Upgrade-safe: update existing service binary path and start type in place.
+            svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
+            if svc.is_null() {
+                let oe = unsafe { GetLastError() };
+                unsafe { CloseServiceHandle(scm) };
+                return Err(format!("OpenServiceW (upgrade) failed (Win32 error {oe})"));
+            }
+            let ok = unsafe {
+                ChangeServiceConfigW(
+                    svc,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    disp_w.as_ptr(),
+                )
+            };
+            let _ = SERVICE_NO_CHANGE;
+            if ok == 0 {
+                let ce = unsafe { GetLastError() };
+                unsafe {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(scm);
+                }
+                return Err(format!("ChangeServiceConfigW failed (Win32 error {ce})"));
+            }
+        } else {
+            unsafe { CloseServiceHandle(scm) };
+            return Err(format!("CreateServiceW failed (Win32 error {err})"));
+        }
     }
 
     // Configure SCM automatic crash-recovery restart (1s delay) for self-healing resilience.
@@ -400,4 +519,29 @@ where
     F: Fn(&std::sync::atomic::AtomicBool) + Send + Sync + 'static,
 {
     Err("Windows Service runtime requires Windows".to_string())
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn service_runtime_status_round_trips() {
+        let st = ServiceRuntimeStatus {
+            updated_at: 1_798_700_000,
+            pid: 4242,
+            files_scanned: 120,
+            threats_detected: 2,
+            files_quarantined: 2,
+            behavior_alerts: 1,
+            ransomware_alerts: 0,
+            files_restored: 12,
+            etw_active: true,
+            wfp_rules: 850,
+            watched_dirs: 6,
+            ransom_dirs: 3,
+        };
+        let raw = st.serialize();
+        assert_eq!(ServiceRuntimeStatus::parse(&raw), Some(st));
+    }
 }

@@ -155,6 +155,21 @@ fn with_sddl_descriptor<R>(
 /// and the current process user SID — stripping inherited `Users` / `Everyone` access.
 #[cfg(windows)]
 pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
+    let user_sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
+    apply_dir_sddl(dir, &sddl)?;
+    Ok(sddl)
+}
+
+/// Hardens a shared status directory so SYSTEM & Admins have Full Control and Authenticated Users
+/// have Read-Only access (allows non-admin tray UI to read service telemetry without write access).
+#[cfg(windows)]
+pub fn harden_readonly_public_dir(dir: &Path) -> Result<(), String> {
+    apply_dir_sddl(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;AU)")
+}
+
+#[cfg(windows)]
+fn apply_dir_sddl(dir: &Path, sddl: &str) -> Result<(), String> {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
@@ -165,9 +180,7 @@ pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
     ensure_safe_local_mutation_path(dir)?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     ensure_safe_local_mutation_path(dir)?;
-    let user_sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
-    with_sddl_descriptor(&sddl, |_sd, dacl| {
+    with_sddl_descriptor(sddl, |_sd, dacl| {
         let mut wide_path = to_wide_path(dir);
         let status = unsafe {
             SetNamedSecurityInfoW(
@@ -187,13 +200,17 @@ pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
             ));
         }
         Ok(())
-    })?;
-    Ok(sddl)
+    })
 }
 
 #[cfg(not(windows))]
 pub fn harden_directory_acl(_dir: &Path) -> Result<String, String> {
     Ok("non-windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn harden_readonly_public_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(windows)]

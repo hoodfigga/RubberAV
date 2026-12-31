@@ -12,16 +12,16 @@ use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
     detect_sysmon_status, enable_process_self_protection, evaluate_connection, evaluate_domain,
     evaluate_persistence_entry, evaluate_process, generate_rule_keypair, generate_sysmon_config_xml,
-    harden_all_process_threads, harden_directory_acl, install_service, launch_desktop_app,
-    load_rules_dir, query_lsass_run_as_ppl,
-    query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
-    snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
-    start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
-    uninstall_service, update_open_threat_feeds, verify_or_seal_binary_integrity,
-    verify_rules_file, AppPaths, BackupVault,
-    BehaviorConfig, BehaviorMonitor, EventHub, ExclusionSnapshot, ExclusionStore, Finding,
-    HashFeedDb, IntegrityStatus, LoadedRulePack, PersistenceEntry, QuarantineVault,
-    RansomwareConfig, RansomwareGuard, RealtimeShield, ScanCache, ScanConfig, ScanEngine,
+    harden_all_process_threads, harden_directory_acl, harden_readonly_public_dir, install_service,
+    launch_desktop_app, load_rules_dir, query_lsass_run_as_ppl, query_service_status,
+    run_as_windows_service, scan_process_memory, service_data_dir, service_status_dir,
+    service_status_path, sign_rules_file, snapshot_dns_cache, snapshot_processes,
+    snapshot_tcp_connections, start_dashboard, start_dashboard_with_stores, start_etw_sensor,
+    start_service, stop_service, test_rules_dir, uninstall_service, update_open_threat_feeds,
+    verify_or_seal_binary_integrity, verify_rules_file, AppPaths, BackupVault, BehaviorConfig,
+    BehaviorMonitor, EventHub, ExclusionSnapshot, ExclusionStore, Finding, HashFeedDb,
+    IntegrityStatus, LoadedRulePack, PersistenceEntry, QuarantineVault, RansomwareConfig,
+    RansomwareGuard, RealtimeShield, ScanCache, ScanConfig, ScanEngine, ServiceRuntimeStatus,
     Severity, ShieldEvent, TrustStatus, WatchConfig, WfpBlocker, DEFAULT_RETENTION_SECS,
 };
 
@@ -118,11 +118,7 @@ fn print_usage() {
     );
 }
 
-fn default_paths() -> AppPaths {
-    let data_dir = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("Rubber");
+fn paths_for_dir(data_dir: PathBuf) -> AppPaths {
     AppPaths {
         cache_path: data_dir.join("cache.redb"),
         vault_dir: data_dir.join("quarantine"),
@@ -133,6 +129,60 @@ fn default_paths() -> AppPaths {
         manifest_path: data_dir.join("integrity.manifest"),
         data_dir,
     }
+}
+
+fn default_paths() -> AppPaths {
+    let data_dir = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("Rubber");
+    paths_for_dir(data_dir)
+}
+
+/// Enumerates real user profile directories under `C:\Users\*` for the `LOCAL SYSTEM` service
+/// (since `LOCAL SYSTEM`'s own `%USERPROFILE%` points to `systemprofile`, not real desktop users).
+fn all_user_service_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut watch_dirs, mut ransom_dirs) = (Vec::new(), Vec::new());
+    let users_root = PathBuf::from(r"C:\Users");
+    if let Ok(rd) = std::fs::read_dir(&users_root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if ent.file_type().map(|t| !t.is_dir() || t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(name.as_str(), "default" | "default user" | "all users") {
+                continue;
+            }
+            if name == "public" {
+                watch_dirs.push(p);
+                continue;
+            }
+            for sub in ["Downloads", "Desktop", r"AppData\Local\Temp"] {
+                let d = p.join(sub);
+                if d.is_dir() {
+                    watch_dirs.push(d);
+                }
+            }
+            for sub in ["Documents", "Desktop", "Pictures"] {
+                let d = p.join(sub);
+                if d.is_dir() {
+                    ransom_dirs.push(d);
+                }
+            }
+        }
+    }
+    let win_temp = PathBuf::from(r"C:\Windows\Temp");
+    if win_temp.is_dir() {
+        watch_dirs.push(win_temp);
+    }
+    if watch_dirs.is_empty() {
+        watch_dirs = default_watch_paths();
+    }
+    if ransom_dirs.is_empty() {
+        ransom_dirs = default_protected_user_dirs();
+    }
+    (watch_dirs, ransom_dirs)
 }
 
 fn reject_unc_path(p: &Path) -> Result<(), CmdErr> {
@@ -376,40 +426,122 @@ fn run_service(args: &[String]) -> CmdResult {
         }
         "run" => run_as_windows_service(|stop_flag| {
             let _ = enable_process_self_protection();
-            let dp = default_paths();
+            let dp = paths_for_dir(service_data_dir());
             let _ = harden_directory_acl(&dp.data_dir);
-            let (engine, _, _) = build_engine_with_rules(&dp.rules_dir, None, &dp.feed_db_path)
-                .unwrap_or_else(|_| (ScanEngine::new(), LoadedRulePack::default(), None));
+            let _ = harden_readonly_public_dir(&service_status_dir());
+            let (engine, loaded_pack, _) =
+                build_engine_with_rules(&dp.rules_dir, None, &dp.feed_db_path)
+                    .unwrap_or_else(|_| (ScanEngine::new(), LoadedRulePack::default(), None));
             let engine = Arc::new(engine);
             let cache = ScanCache::open(&dp.cache_path).ok().map(Arc::new);
             let vault = QuarantineVault::open(&dp.vault_dir).ok().map(Arc::new);
-            let watch_dirs = default_watch_paths();
+            let hub = Arc::new(EventHub::new());
+            let (watch_dirs, ransom_dirs) = all_user_service_dirs();
+            let (watched_cnt, ransom_cnt) = (watch_dirs.len(), ransom_dirs.len());
+
+            // 1. Real-Time File Shield (auto-quarantine ON across all user profiles + Temp + Public)
+            let hub_fs = Arc::clone(&hub);
             let fs_h = (!watch_dirs.is_empty())
                 .then(|| {
                     RealtimeShield::start(
                         Arc::clone(&engine),
-                        ScanConfig::default(),
+                        ScanConfig { exclusions: load_exclusions_snap(&dp.exclusions_path), ..Default::default() },
                         WatchConfig {
                             paths: watch_dirs,
                             recursive: true,
                             debounce: Duration::from_millis(150),
                             auto_quarantine: true,
-                            ignore_prefixes: vec![dp.data_dir],
+                            ignore_prefixes: vec![dp.data_dir.clone(), service_status_dir()],
                         },
                         cache,
                         vault,
-                        |_| {},
+                        move |ev| {
+                            if let ShieldEvent::Scanned { verdict, quarantined_id } = ev {
+                                hub_fs.files_scanned.fetch_add(1, Ordering::Relaxed);
+                                if verdict.severity == Severity::Malicious && !verdict.excluded {
+                                    hub_fs.threats_detected.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if quarantined_id.is_some() {
+                                    hub_fs.files_quarantined.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        },
                     )
                     .ok()
                 })
                 .flatten();
-            let beh_h = BehaviorMonitor::start(BehaviorConfig::default(), |_| {}).ok();
-            let etw_h = start_etw_sensor(|_| {}).ok();
+
+            // 2. Behavioral Process + Registry Monitor
+            let hub_beh = Arc::clone(&hub);
+            let beh_h = BehaviorMonitor::start(BehaviorConfig::default(), move |_| {
+                hub_beh.behavior_alerts.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok();
+
+            // 3. 12-Provider Elevated Real-Time ETW Sensor (Kernel-Process, Kernel-File, PS, WMI, DotNET, etc.)
+            let hub_etw = Arc::clone(&hub);
+            let etw_h = start_etw_sensor(move |_| {
+                hub_etw.behavior_alerts.fetch_add(1, Ordering::Relaxed);
+            })
+            .ok();
+
+            // 4. Ransomware Guard (canaries + Restart Manager freeze + auto-rollback across all user profiles)
+            let hub_rw = Arc::clone(&hub);
+            let mut rw_cfg = RansomwareConfig::with_defaults(dp.backup_dir.clone());
+            rw_cfg.protected_dirs = ransom_dirs;
+            rw_cfg.auto_rollback = true;
+            rw_cfg.freeze_offenders = true;
+            let rw_h = (!rw_cfg.protected_dirs.is_empty())
+                .then(|| {
+                    RansomwareGuard::start(rw_cfg, move |a| {
+                        hub_rw.ransomware_alerts.fetch_add(1, Ordering::Relaxed);
+                        hub_rw.files_restored.fetch_add(a.restored_files.len() as u64, Ordering::Relaxed);
+                    })
+                    .ok()
+                    .map(|(h, _)| h)
+                })
+                .flatten();
+
+            // 5. Dynamic Ring-0 WFP Blocker (crash-safe dynamic session for feed C2 IP rules)
+            let (wfp_h, wfp_rules) = match WfpBlocker::open_dynamic() {
+                Ok(mut b) => {
+                    let n = loaded_pack
+                        .ip_rules
+                        .iter()
+                        .filter(|r| b.block_remote_ipv4(r.ip, &r.rule_id).is_ok())
+                        .count();
+                    (Some(b), n)
+                }
+                Err(_) => (None, 0),
+            };
+
             let _ = harden_all_process_threads();
+            let status_path = service_status_path();
+            let mut last_hb = Instant::now() - Duration::from_secs(10);
             while !stop_flag.load(Ordering::Relaxed) {
+                if last_hb.elapsed() >= Duration::from_secs(3) {
+                    last_hb = Instant::now();
+                    let st = ServiceRuntimeStatus {
+                        updated_at: rubber::util::now_epoch_secs(),
+                        pid: std::process::id(),
+                        files_scanned: hub.files_scanned.load(Ordering::Relaxed),
+                        threats_detected: hub.threats_detected.load(Ordering::Relaxed),
+                        files_quarantined: hub.files_quarantined.load(Ordering::Relaxed),
+                        behavior_alerts: hub.behavior_alerts.load(Ordering::Relaxed),
+                        ransomware_alerts: hub.ransomware_alerts.load(Ordering::Relaxed),
+                        files_restored: hub.files_restored.load(Ordering::Relaxed),
+                        etw_active: etw_h.is_some(),
+                        wfp_rules,
+                        watched_dirs: watched_cnt,
+                        ransom_dirs: ransom_cnt,
+                    };
+                    let _ = st.write_to(&status_path);
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            drop(wfp_h);
             if let Some(h) = etw_h { h.stop(); }
+            if let Some(h) = rw_h { let _ = h.stop(); }
             if let Some(h) = beh_h { let _ = h.stop(); }
             if let Some(h) = fs_h { let _ = h.stop(); }
         })?,

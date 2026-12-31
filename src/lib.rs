@@ -49,8 +49,8 @@ pub use etw::{
 pub use exclusions::{ExclusionList, ExclusionSnapshot, ExclusionStore};
 pub use hardening::{
     dpapi_protect, dpapi_unprotect, enable_process_self_protection, harden_all_process_threads,
-    harden_current_thread_dacl, harden_directory_acl, verify_or_seal_binary_integrity,
-    IntegrityStatus, SelfProtectionStatus,
+    harden_current_thread_dacl, harden_directory_acl, harden_readonly_public_dir,
+    verify_or_seal_binary_integrity, IntegrityStatus, SelfProtectionStatus,
 };
 pub use memscan::{
     count_unshared_valid_pages, evaluate_private_exec_region, scan_process_memory, MemoryAlert,
@@ -81,8 +81,9 @@ pub use rules::{
 };
 pub use scanner::{ScanConfig, ScanEngine};
 pub use service::{
-    install_service, query_service_status, run_as_windows_service, start_service, stop_service,
-    uninstall_service, validate_service_binary_path, ServiceStateInfo, SERVICE_NAME,
+    install_service, query_service_status, run_as_windows_service, service_data_dir,
+    service_status_dir, service_status_path, start_service, stop_service, uninstall_service,
+    validate_service_binary_path, ServiceRuntimeStatus, ServiceStateInfo, SERVICE_NAME,
 };
 pub use trust::{
     enumerate_alternate_streams, extract_embedded_cert_sha256s, parse_zone_identifier, read_motw,

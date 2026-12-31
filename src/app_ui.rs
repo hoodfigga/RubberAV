@@ -46,7 +46,9 @@ use crate::rules::{
     LoadedRulePack, RuleTestReport,
 };
 use crate::scanner::{ScanConfig, ScanEngine};
-use crate::service::query_service_status;
+use crate::service::{
+    query_service_status, service_status_path, ServiceRuntimeStatus, ServiceStateInfo,
+};
 use crate::util::{is_unc_or_device_path, random_u64};
 #[cfg(windows)]
 use crate::util::{to_wide_str, wide_cstr_to_string};
@@ -261,6 +263,9 @@ struct RubberApp {
     armed_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
     pending_initial_hide_frames: u8,
+    service_running: bool,
+    service_status: Option<ServiceRuntimeStatus>,
+    last_service_poll: Instant,
 }
 
 impl RubberApp {
@@ -288,9 +293,13 @@ impl RubberApp {
             .then(|| BackupVault::open(&paths.backup_dir).ok().map(Arc::new))
             .flatten();
 
+        let service_running = matches!(query_service_status(), Ok(ServiceStateInfo::Running));
+        let service_status = service_running
+            .then(|| ServiceRuntimeStatus::read_from(&service_status_path()))
+            .flatten();
         let (tx, rx) = mpsc::channel();
         let (tray_tx, tray_rx) = mpsc::channel();
-        let armed_flag = Arc::new(AtomicBool::new(auto_arm));
+        let armed_flag = Arc::new(AtomicBool::new(auto_arm || service_running));
         let quit_flag = Arc::new(AtomicBool::new(false));
         let tray = TrayHost::start(
             cc.egui_ctx.clone(),
@@ -359,6 +368,9 @@ impl RubberApp {
             armed_flag,
             quit_flag,
             pending_initial_hide_frames: if start_visible { 0 } else { 3 },
+            service_running,
+            service_status,
+            last_service_poll: Instant::now(),
         };
         app.refresh_local_stores();
         app.spawn_doctor_refresh();
@@ -377,11 +389,35 @@ impl RubberApp {
                 true,
             );
         }
-        if auto_arm {
+        // When the LOCAL SYSTEM Windows Service is already protecting the host, avoid spawning
+        // duplicate user-mode watchers/canaries on top of it; otherwise honor `--arm` directly.
+        if auto_arm && !service_running {
             app.arm_protection();
         }
         let _ = harden_all_process_threads();
         app
+    }
+
+    fn is_protected(&self) -> bool {
+        self.shields.is_some() || self.service_running
+    }
+
+    fn poll_service_status(&mut self) {
+        if self.last_service_poll.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_service_poll = Instant::now();
+        let running = matches!(query_service_status(), Ok(ServiceStateInfo::Running));
+        self.service_status = running
+            .then(|| ServiceRuntimeStatus::read_from(&service_status_path()))
+            .flatten();
+        if running != self.service_running {
+            self.service_running = running;
+            self.armed_flag.store(self.is_protected(), Ordering::Relaxed);
+            if let Some(ref tray) = self.tray {
+                tray.refresh_tooltip();
+            }
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -868,6 +904,7 @@ impl eframe::App for RubberApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_messages();
         self.drain_tray_commands(ctx);
+        self.poll_service_status();
 
         // `eframe` forces windows visible after frame 0; hide back to tray when launched tray-first.
         if self.pending_initial_hide_frames > 0 {
@@ -886,6 +923,8 @@ impl eframe::App for RubberApp {
         }
         if self.shields.is_some() || self.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else if self.service_running {
+            ctx.request_repaint_after(Duration::from_secs(3));
         }
 
         egui::SidePanel::left("rubber_sidebar")
@@ -961,7 +1000,9 @@ impl RubberApp {
                     "Micro-ML + Rules".into()
                 };
                 badge(ui, &feed_lbl, SKY, SKY_SOFT);
-                let (st_lbl, st_fg, st_bg) = if self.shields.is_some() {
+                let (st_lbl, st_fg, st_bg) = if self.service_running {
+                    ("SYSTEM PROTECTED", GREEN, GREEN_SOFT)
+                } else if self.shields.is_some() {
                     ("PROTECTED", GREEN, GREEN_SOFT)
                 } else {
                     ("STANDBY", YELLOW, YELLOW_SOFT)
@@ -978,7 +1019,7 @@ impl RubberApp {
         let pulse = (self.started_at.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-            draw_rubber_shield(ui.painter(), rect, self.shields.is_some(), pulse * 0.5, BG_SIDEBAR);
+            draw_rubber_shield(ui.painter(), rect, self.is_protected(), pulse * 0.5, BG_SIDEBAR);
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -991,8 +1032,14 @@ impl RubberApp {
         });
         ui.add_space(14.0);
 
-        let armed = self.shields.is_some();
-        let (pill_bg, pill_fg, pill_txt) = if armed { (GREEN_SOFT, GREEN, "SHIELD ARMED") } else { (YELLOW_SOFT, YELLOW, "SHIELD STANDBY") };
+        let armed = self.is_protected();
+        let (pill_bg, pill_fg, pill_txt) = if self.service_running {
+            (GREEN_SOFT, GREEN, "SYSTEM SERVICE LIVE")
+        } else if armed {
+            (GREEN_SOFT, GREEN, "SHIELD ARMED")
+        } else {
+            (YELLOW_SOFT, YELLOW, "SHIELD STANDBY")
+        };
         Frame::new()
             .fill(pill_bg)
             .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pill_fg.r(), pill_fg.g(), pill_fg.b(), 140)))
@@ -1095,7 +1142,8 @@ impl RubberApp {
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
-        let armed = self.shields.is_some();
+        let local_armed = self.shields.is_some();
+        let armed = self.is_protected();
         let pulse = (self.started_at.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
         let hero_accent = if armed { GREEN } else { YELLOW };
 
@@ -1113,53 +1161,82 @@ impl RubberApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(if armed { "Real-Time Protection Active" } else { "Protection in Standby" })
-                                    .size(21.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
+                                RichText::new(if self.service_running {
+                                    "LOCAL SYSTEM Protection Active"
+                                } else if local_armed {
+                                    "Real-Time Protection Active"
+                                } else {
+                                    "Protection in Standby"
+                                })
+                                .size(21.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
                             );
                             ui.add_space(6.0);
                             if armed {
-                                badge(ui, "LIVE", GREEN, GREEN_SOFT);
+                                badge(ui, if self.service_running { "SYSTEM LIVE" } else { "LIVE" }, GREEN, GREEN_SOFT);
                             } else {
                                 badge(ui, "READY", YELLOW, YELLOW_SOFT);
                             }
                         });
                         ui.add_space(3.0);
-                        let sub = self.shields.as_ref().map_or_else(
-                            || "Arm Protection to activate real-time file monitoring, 12-provider TDH ETW, Micro-ML, and ransomware rollback.".to_string(),
-                            |s| format!("File Shield + Behavioral/ML Monitor + Ransomware Guard online  |  {}", s.etw_note),
-                        );
+                        let sub = if self.service_running {
+                            match &self.service_status {
+                                Some(st) => format!(
+                                    "RubberAV Service (LOCAL SYSTEM, pid={}) protecting {} watch dir(s) + {} ransom dir(s)  |  ETW: {}  |  WFP: {} IP rule(s)  |  1s SCM auto-respawn",
+                                    st.pid, st.watched_dirs, st.ransom_dirs, if st.etw_active { "ACTIVE" } else { "standby" }, st.wfp_rules
+                                ),
+                                None => "RubberAV Service (LOCAL SYSTEM) active in background with elevated ETW, auto-quarantine, ransomware rollback, and 1s SCM auto-respawn.".into(),
+                            }
+                        } else {
+                            self.shields.as_ref().map_or_else(
+                                || "Arm Protection to activate real-time file monitoring, 12-provider TDH ETW, Micro-ML, and ransomware rollback.".to_string(),
+                                |s| format!("File Shield + Behavioral/ML Monitor + Ransomware Guard online  |  {}", s.etw_note),
+                            )
+                        };
                         ui.label(RichText::new(sub).size(12.5).color(TEXT_MUTED));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            let (txt, bg, fg) = if armed {
-                                ("Disarm Protection", BG_CARD_ALT, TEXT_PRIMARY)
+                            if self.service_running && !local_armed {
+                                badge(ui, "AUTO-QUARANTINE ON", GREEN, GREEN_SOFT);
+                                badge(ui, "RANSOMWARE ROLLBACK ON", GREEN, GREEN_SOFT);
+                                badge(ui, "12-PROVIDER ETW", SKY, SKY_SOFT);
+                                badge(ui, "SCM AUTO-RESPAWN", YELLOW, YELLOW_SOFT);
                             } else {
-                                ("Arm Protection", YELLOW, BG_CANVAS)
-                            };
-                            if primary_button(ui, txt, bg, fg).clicked() {
-                                if armed { self.disarm_protection(); } else { self.arm_protection(); }
+                                let (txt, bg, fg) = if local_armed {
+                                    ("Disarm Protection", BG_CARD_ALT, TEXT_PRIMARY)
+                                } else {
+                                    ("Arm Protection", YELLOW, BG_CANVAS)
+                                };
+                                if primary_button(ui, txt, bg, fg).clicked() {
+                                    if local_armed { self.disarm_protection(); } else { self.arm_protection(); }
+                                }
+                                ui.add_space(12.0);
+                                ui.add_enabled_ui(!local_armed, |ui| {
+                                    toggle_pill(ui, &mut self.opt_auto_quarantine, "Auto-Quarantine");
+                                    toggle_pill(ui, &mut self.opt_ransom_freeze, "Freeze Ransomware");
+                                    toggle_pill(ui, &mut self.opt_ransom_rollback, "Auto-Rollback");
+                                    toggle_pill(ui, &mut self.opt_wfp_enforce, "WFP Ring-0");
+                                });
                             }
-                            ui.add_space(12.0);
-                            ui.add_enabled_ui(!armed, |ui| {
-                                toggle_pill(ui, &mut self.opt_auto_quarantine, "Auto-Quarantine");
-                                toggle_pill(ui, &mut self.opt_ransom_freeze, "Freeze Ransomware");
-                                toggle_pill(ui, &mut self.opt_ransom_rollback, "Auto-Rollback");
-                                toggle_pill(ui, &mut self.opt_wfp_enforce, "WFP Ring-0");
-                            });
                         });
                     });
                 });
             });
 
         ui.add_space(12.0);
+        let svc = self.service_status.as_ref();
+        let scanned_tot = self.hub.files_scanned.load(Ordering::Relaxed) + svc.map_or(0, |s| s.files_scanned);
+        let threats_tot = self.hub.threats_detected.load(Ordering::Relaxed) + svc.map_or(0, |s| s.threats_detected);
+        let quar_tot = self.quarantine_items.len() as u64 + svc.map_or(0, |s| s.files_quarantined);
+        let beh_tot = self.hub.behavior_alerts.load(Ordering::Relaxed) + svc.map_or(0, |s| s.behavior_alerts);
+        let rest_tot = self.hub.files_restored.load(Ordering::Relaxed) + svc.map_or(0, |s| s.files_restored);
         let metrics = [
-            ("FILES SCANNED", self.hub.files_scanned.load(Ordering::Relaxed).to_string(), TEXT_PRIMARY, SKY),
-            ("THREATS CAUGHT", self.hub.threats_detected.load(Ordering::Relaxed).to_string(), RED, RED),
-            ("QUARANTINED", self.quarantine_items.len().to_string(), YELLOW, YELLOW),
-            ("BEHAVIOR ALERTS", self.hub.behavior_alerts.load(Ordering::Relaxed).to_string(), YELLOW, YELLOW),
-            ("ROLLBACKS", self.hub.files_restored.load(Ordering::Relaxed).to_string(), GREEN, GREEN),
+            ("FILES SCANNED", scanned_tot.to_string(), TEXT_PRIMARY, SKY),
+            ("THREATS CAUGHT", threats_tot.to_string(), RED, RED),
+            ("QUARANTINED", quar_tot.to_string(), YELLOW, YELLOW),
+            ("BEHAVIOR ALERTS", beh_tot.to_string(), YELLOW, YELLOW),
+            ("ROLLBACKS", rest_tot.to_string(), GREEN, GREEN),
             ("BACKED-UP DOCS", self.backup_items.len().to_string(), SKY, SKY),
         ];
         ui.columns(6, |cols| {
