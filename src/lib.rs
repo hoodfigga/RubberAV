@@ -19,6 +19,7 @@ pub mod signatures;
 pub mod trust;
 pub mod verdict;
 pub mod watcher;
+pub mod wfp;
 
 pub use behavior::{
     evaluate_persistence_entry, evaluate_process, normalize_cmd_obfuscation, snapshot_processes,
@@ -32,8 +33,10 @@ pub use doc::{
     looks_like_pdf,
 };
 pub use etw::{
-    audit_scheduled_tasks, default_tasks_dir, evaluate_etw_event, evaluate_powershell_scriptblock,
-    parse_scheduled_task_xml, start_etw_sensor, EtwSensorHandle, ScheduledTaskAudit,
+    audit_scheduled_tasks, default_tasks_dir, detect_sysmon_status, evaluate_etw_event,
+    evaluate_lsass_open_event, evaluate_powershell_scriptblock, generate_sysmon_config_xml,
+    lookup_recent_file_pid, parse_scheduled_task_xml, query_lsass_run_as_ppl,
+    record_recent_file_pid, start_etw_sensor, EtwSensorHandle, ScheduledTaskAudit, SysmonStatus,
 };
 pub use exclusions::{ExclusionList, ExclusionSnapshot, ExclusionStore};
 pub use hardening::{
@@ -41,7 +44,8 @@ pub use hardening::{
     IntegrityStatus,
 };
 pub use memscan::{
-    evaluate_private_exec_region, scan_process_memory, MemoryAlert, MemoryScanReport,
+    count_unshared_valid_pages, evaluate_private_exec_region, scan_process_memory, MemoryAlert,
+    MemoryScanReport,
 };
 pub use network::{
     evaluate_connection, evaluate_domain, is_external_ipv4, snapshot_dns_cache,
@@ -71,3 +75,4 @@ pub use verdict::{Category, FileKind, Finding, Severity, Verdict};
 pub use watcher::{
     default_watch_paths, RealtimeShield, ShieldEvent, ShieldHandle, ShieldStats, WatchConfig,
 };
+pub use wfp::{validate_block_ip, validate_isolate_app, WfpBlocker, WfpRuleRecord};

@@ -23,10 +23,10 @@ Rubber combines static analysis, incremental caching, cryptographic signature ve
 | External Rules & Feeds | `src/rules.rs` | Loads `.rules` packs (`hash`, `pattern`, `hex`, `ip`, `domain`, `imphash`, `blocked_cert`) with optional Ed25519 signature verification (`ed25519-dalek`), pre-activation staging smoke tests (`rubber rules test`), and constant-RAM `redb` SHA-256 CSV feed import. Cache entries invalidate automatically when rules change. |
 | Quarantine & Exclusions | `src/quarantine.rs`, `src/exclusions.rs` | Encrypts isolated files at rest with ChaCha20-Poly1305 AEAD (`*.rqv`) using a DPAPI-sealed master key, verifies integrity before restore, supports 30-day retention purge, and enforces SHA-256 and boundary-checked path exclusions (rejecting drive roots and wildcards). |
 | Real-Time File Shield | `src/watcher.rs` | Overlapped `ReadDirectoryChangesW` directory watcher with write-completion debouncing (`150 ms` default), transient lock retries, and optional auto-quarantine. |
-| Behavioral Monitor & ETW | `src/behavior.rs`, `src/etw.rs` | Tracks process creation, parent-child chains, process-tree cumulative group scoring, cmdline caret/quote deobfuscation, and MITRE ATT&CK tags via `CreateToolhelp32Snapshot` and `NtQueryInformationProcess`; watches `HKCU\...\Run` and `RunOnce` with `RegNotifyChangeKeyValue`; audits Scheduled Task XML; and optionally subscribes to elevated driverless ETW (`Kernel-Process` 1/5, `PowerShell` 4103/4104, `WMI-Activity` 5861, `Bits-Client` 3/16403, `DotNETRuntime` 151). |
-| Process Memory Scanner | `src/memscan.rs` | Non-admin user-mode `VirtualQueryEx`, `ReadProcessMemory`, and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` scanner detecting unbacked `MEM_PRIVATE` executable PE images (reflective DLL injection), in-memory signatures, and threads starting in unbacked private memory. |
-| Network & DNS Auditor | `src/network.rs` | Maps active IPv4 TCP connections to owning PIDs via `GetExtendedTcpTable`, inspects the local Windows DNS cache (`DnsGetCacheDataTable`), and flags LOLBin/drop-zone sockets, suspicious C2 ports, blocked IPs/domains, and algorithmic DGA domains. |
-| Ransomware Guard | `src/ransomware.rs` | Plants hidden canary files, stores gzip-compressed snapshots across ~95 user document/code/database/archive/media extensions in `redb`, detects canary tampering, high-entropy overwrite bursts, and mass ransomware-extension renames, optionally suspends locking processes via Windows Restart Manager (`RmGetList`) + `NtSuspendProcess`, and rolls back damaged files. |
+| Behavioral Monitor & ETW | `src/behavior.rs`, `src/etw.rs` | Tracks process creation, parent-child chains, process-tree cumulative group scoring, cmdline caret/quote deobfuscation, and MITRE ATT&CK tags via `CreateToolhelp32Snapshot` and `NtQueryInformationProcess`; watches `HKCU\...\Run` and `RunOnce` with `RegNotifyChangeKeyValue`; audits Scheduled Task XML; detects user-installed Sysmon (`rubber sysmon config` generates Event 27 PE-block XML); and optionally subscribes to elevated driverless ETW (`Kernel-Process` 1/5, `PowerShell` 4103/4104, `WMI-Activity` 5861, `Bits-Client` 3/16403, `DotNETRuntime` 151, `Kernel-File`, `Kernel-Audit-API-Calls` Event 5 LSASS access, and `DNS-Client` 3008/3020). |
+| Process Memory Scanner | `src/memscan.rs` | Non-admin user-mode `VirtualQueryEx`, `ReadProcessMemory`, `K32QueryWorkingSetEx`, and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` scanner detecting unbacked `MEM_PRIVATE` PE images, in-memory signatures, unbacked thread starts, copy-on-write patched OS security DLLs (`ntdll`, `amsi`, `advapi32`, `kernelbase`), and process hollowing, herpaderping, and ghosting without trusting the PEB. |
+| Network, DNS & WFP Containment | `src/network.rs`, `src/wfp.rs` | Maps active IPv4 TCP connections to owning PIDs (`GetExtendedTcpTable`), inspects the local Windows DNS cache (`DnsGetCacheDataTable`), flags LOLBin/drop-zone sockets, C2 ports, blocked IPs/domains, and DGA domains, and provides dynamic-session Ring-0 WFP outbound IP/app blocking (`fwpuclnt.dll`, `FWPM_SESSION_FLAG_DYNAMIC`) with mandatory loopback and self exemptions when elevated. |
+| Ransomware Guard | `src/ransomware.rs` | Plants hidden canary files, stores gzip-compressed snapshots across ~95 user document/code/database/archive/media extensions in `redb`, detects canary tampering, high-entropy overwrite bursts, and mass ransomware-extension renames, optionally suspends offending processes via Windows Restart Manager (`RmGetList`) fused with `Kernel-File` ETW issuing-PID attribution + `NtSuspendProcess`, and rolls back damaged files. |
 | Hardening, Service & UI | `src/hardening.rs`, `src/service.rs`, `src/dashboard.rs` | Seals keys and binary integrity manifests with Windows DPAPI, restricts `%LOCALAPPDATA%\Rubber` NTFS ACLs to `SYSTEM`, `Administrators`, and the current user SID, supports native Windows Service registration (`RubberAV`), and serves a localhost-only (`127.0.0.1`) HTTP dashboard with a per-session `X-Rubber-Token` CSRF header. |
 
 ## Measured Performance
@@ -40,7 +40,7 @@ Measured on Windows x64 (`8` worker threads) scanning a directory of `1,060` fil
 | Live process and `HKCU` Run-key audit (`171` to `181` processes) | `6.7 ms` to `7.7 ms` |
 | Live IPv4 TCP and DNS cache audit (`103` to `114` TCP entries) | `7.9 ms` to `8.7 ms` |
 | Live user-mode process memory and thread start-address scan (`33` processes, `130` exec regions) | `772.1 ms` |
-| Automated integration test suite (`26` tests) | `1.09 s` |
+| Automated integration test suite (`27` tests) | `1.13 s` |
 
 ## Build and Test
 
@@ -62,7 +62,7 @@ All tests use benign synthetic fixtures (EICAR decoded in memory, synthetic PE64
 ## CLI Reference
 
 ```powershell
-# Unified real-time protection (file shield + behavior monitor + ransomware guard + localhost UI)
+# Unified real-time protection (file shield + behavior monitor + ransomware guard + localhost UI; add --wfp-block when elevated)
 rubber protect --quarantine --freeze --ui 17890
 
 # On-demand directory or file scan
@@ -74,6 +74,10 @@ rubber monitor --interval-ms 200
 rubber ps
 rubber memscan
 rubber net
+rubber wfp block-ip 198.51.100.250
+rubber wfp isolate-app "C:\path\to\suspect.exe"
+rubber sysmon status
+rubber sysmon config
 rubber tasks
 
 # External rules, staging smoke tests, Ed25519 signing, and SHA-256 threat feed import

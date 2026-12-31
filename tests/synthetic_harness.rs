@@ -874,7 +874,7 @@ fn dashboard_serves_ui_enforces_csrf_and_scans_via_api() {
     // 2. GET /api/status returns valid JSON counters.
     let st = send_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(st.starts_with("HTTP/1.1 200 OK"));
-    assert!(st.contains("\"version\":\"1.2.0\""));
+    assert!(st.contains("\"version\":\"1.3.0\""));
 
     // 3. POST /api/scan without CSRF token MUST be rejected (403).
     let body = sample.to_string_lossy();
@@ -1392,4 +1392,138 @@ fn v12_cmdline_deobf_tree_etw_dga_memscan_and_rule_staging() {
     assert!(good_rep.passed, "valid rule pack must pass staging test: {good_rep:?}");
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v13_working_set_patched_dll_wfp_guardrails_kernel_etw_and_sysmon() {
+    use std::net::Ipv4Addr;
+
+    // 1. QueryWorkingSetEx bitfield helper unit check (bit 0 = Valid, bit 15 = Shared).
+    let shared_valid = 0x1usize | (1usize << 15);
+    let cow_patched = 0x1usize; // Valid == 1, Shared == 0
+    let paged_out = 0usize;
+    assert_eq!(
+        rubber::count_unshared_valid_pages(&[shared_valid, cow_patched, paged_out, cow_patched]),
+        2
+    );
+
+    // 2. LIVE Windows verification of K32QueryWorkingSetEx copy-on-write patched-DLL detection:
+    // Load amsi.dll, trigger harmless identical-byte CoW on 1 byte of its .text, and prove memscan catches it!
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{
+            VirtualProtect, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        };
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        }
+        let h_amsi = unsafe { LoadLibraryA(b"amsi.dll\0".as_ptr()) };
+        if !h_amsi.is_null() {
+            let base = h_amsi as usize;
+            let hdr = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+            let pe_off = u32::from_le_bytes(hdr[0x3C..0x40].try_into().unwrap()) as usize;
+            let num_sec = u16::from_le_bytes(hdr[pe_off + 6..pe_off + 8].try_into().unwrap()) as usize;
+            let opt_sz = u16::from_le_bytes(hdr[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
+            let sec_off = pe_off + 24 + opt_sz;
+            let mut text_va = None;
+            for i in 0..num_sec {
+                let s = sec_off + i * 40;
+                if hdr[s..s + 8].starts_with(b".text\0") {
+                    let rva = u32::from_le_bytes(hdr[s + 12..s + 16].try_into().unwrap()) as usize;
+                    text_va = Some(base + rva);
+                    break;
+                }
+            }
+            if let Some(target_va) = text_va {
+                // Trigger genuine copy-on-write by writing the exact same byte back (zero behavioral change).
+                let ptr = target_va as *mut u8;
+                let mut old_prot = 0u32;
+                let ok = unsafe {
+                    VirtualProtect(ptr as *const c_void, 1, PAGE_EXECUTE_READWRITE, &mut old_prot)
+                };
+                if ok != 0 {
+                    unsafe {
+                        let orig = std::ptr::read_volatile(ptr);
+                        std::ptr::write_volatile(ptr, orig);
+                        let mut dummy = 0u32;
+                        VirtualProtect(ptr as *const c_void, 1, PAGE_EXECUTE_READ, &mut dummy);
+                    }
+                    let rep = rubber::scan_process_memory(
+                        Some(std::process::id()),
+                        true,
+                        &ScanEngine::new().signatures,
+                    )
+                    .expect("memscan self after CoW touch");
+                    assert!(
+                        rep.alerts.iter().any(|a| a.findings.iter().any(|f| {
+                            f.rule_id == "MEM.PATCHED_SYSTEM_DLL" && f.detail.contains("amsi.dll")
+                        })),
+                        "expected MEM.PATCHED_SYSTEM_DLL for amsi.dll in {:?}",
+                        rep.alerts
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. WFP Dynamic Blocker guardrails: reject loopback/broadcast/protected OS/self binaries.
+    assert!(rubber::validate_block_ip(Ipv4Addr::new(127, 0, 0, 1)).is_err());
+    assert!(rubber::validate_block_ip(Ipv4Addr::new(0, 0, 0, 0)).is_err());
+    assert!(rubber::validate_block_ip(Ipv4Addr::new(255, 255, 255, 255)).is_err());
+    assert!(rubber::validate_block_ip(Ipv4Addr::new(169, 254, 1, 1)).is_err());
+    assert!(rubber::validate_block_ip(SYNTHETIC_TEST_C2_IP).is_ok());
+
+    assert!(rubber::validate_isolate_app(Path::new(r"C:\Windows\System32\lsass.exe")).is_err());
+    assert!(rubber::validate_isolate_app(Path::new(r"C:\Windows\System32\svchost.exe")).is_err());
+    assert!(rubber::validate_isolate_app(Path::new(r"C:\Tools\rubber.exe")).is_err());
+    assert!(rubber::validate_isolate_app(Path::new(r"C:\Users\Test\Downloads\dropper.exe")).is_ok());
+
+    // Open dynamic WFP session: succeeds cleanly when elevated, or returns graceful non-admin error.
+    match rubber::WfpBlocker::open_dynamic() {
+        Ok(mut blocker) => {
+            let id = blocker
+                .block_remote_ipv4(SYNTHETIC_TEST_C2_IP, "v13 synthetic dynamic WFP test")
+                .expect("dynamic WFP filter add");
+            assert_eq!(blocker.active_rules().len(), 1);
+            blocker.unblock(id).expect("dynamic WFP filter delete");
+            assert!(blocker.active_rules().is_empty());
+        }
+        Err(msg) => {
+            assert!(
+                msg.contains("Administrator"),
+                "unexpected non-admin WFP error: {msg}"
+            );
+        }
+    }
+
+    // 4. Kernel-Audit-API-Calls LSASS OpenProcess evaluator (non-PPL).
+    let lsass_hit = rubber::evaluate_lsass_open_event(4444, 700, 700, 0x0010)
+        .expect("PROCESS_VM_READ on LSASS must alert");
+    assert_eq!(lsass_hit.severity, Severity::Malicious);
+    assert!(lsass_hit
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "ETW.LSASS_OPEN_PROCESS" && f.mitre.as_deref() == Some("T1003.001")));
+    // Benign limited query must NOT alert.
+    assert!(rubber::evaluate_lsass_open_event(4444, 700, 700, 0x1000).is_none());
+    assert!(rubber::evaluate_lsass_open_event(4444, 999, 700, 0x0010).is_none());
+
+    // 5. Kernel-File issuing-PID cache attribution & DNS-Client ETW DGA evaluation.
+    rubber::record_recent_file_pid("quarterly_budget.xlsx", 5512);
+    assert_eq!(
+        rubber::lookup_recent_file_pid(Path::new(r"C:\Users\Test\Documents\quarterly_budget.xlsx"), 10),
+        Some(5512)
+    );
+    let dns_etw = rubber::evaluate_etw_event("dns_client", 3008, 4321, "xqk8vzn3pbm7rft2w.com")
+        .expect("DNS-Client ETW DGA domain must alert");
+    assert_eq!(dns_etw.source, "etw_dns");
+
+    // 6. Sysmon Co-Pilot status/XML generator & LSASS RunAsPPL check work non-admin.
+    let _sysmon_st = rubber::detect_sysmon_status();
+    let _ppl = rubber::query_lsass_run_as_ppl();
+    let xml = rubber::generate_sysmon_config_xml();
+    assert!(xml.contains("<FileBlockExecutable"));
+    assert!(xml.contains("lsass.exe"));
 }

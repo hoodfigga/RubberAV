@@ -1,11 +1,16 @@
-//! Pure User-Mode Process Memory & Thread Start-Address Scanner.
-//! Inspects non-protected user processes via `VirtualQueryEx`, `ReadProcessMemory`, and
-//! `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` to catch:
+//! Pure User-Mode Process Memory, Patched-DLL, Hollowing & Thread Start-Address Scanner.
+//! Inspects non-protected user processes via `VirtualQueryEx`, `ReadProcessMemory`,
+//! `K32QueryWorkingSetEx`, and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` to catch:
 //! - Unbacked `MEM_PRIVATE` executable memory containing `MZ`+`PE` headers (reflective DLL injection)
 //! - Rubber signature matches inside unbacked executable private memory (shellcode/in-memory loaders)
 //! - Threads whose start address lies inside unbacked `MEM_PRIVATE` memory (remote thread injection)
+//! - Copy-on-write patched pages (`Valid && !Shared`) in OS security DLL `.text` sections (`ntdll`, `amsi`, `advapi32`, `kernelbase`)
+//! - Process hollowing (`MEM_IMAGE` replaced by `MEM_PRIVATE`), herpaderping (`.text` vs disk mismatch), and ghosting (deleted backing file)
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use crate::behavior::{is_protected_process, snapshot_processes, ProcessInfo};
 use crate::signatures::SignatureDb;
@@ -78,6 +83,15 @@ pub struct MemoryScanReport {
     pub alerts: Vec<MemoryAlert>,
 }
 
+/// Counts pages marked resident (`Valid`, bit 0) but no longer shared (`Shared == 0`, bit 15)
+/// in `PSAPI_WORKING_SET_EX_BLOCK` flags—indicating copy-on-write modification of a code page.
+pub fn count_unshared_valid_pages(flags: &[usize]) -> usize {
+    flags
+        .iter()
+        .filter(|&&f| (f & 0x1) != 0 && ((f >> 15) & 0x1) == 0)
+        .count()
+}
+
 /// Evaluates an extracted private executable memory buffer (shared by live scanner & unit tests).
 pub fn evaluate_private_exec_region(
     base_addr: usize,
@@ -146,7 +160,7 @@ pub fn scan_process_memory(
             report.processes_skipped += 1;
             continue;
         }
-        match scan_single_process(p.pid, &p.exe_name, signatures) {
+        match scan_single_process(p.pid, &p.exe_name, p.image_path.as_deref(), signatures) {
             Some((regions, findings)) => {
                 report.processes_scanned += 1;
                 report.regions_inspected += regions;
@@ -178,6 +192,7 @@ pub fn scan_process_memory(
 fn scan_single_process(
     pid: u32,
     exe_name: &str,
+    image_path: Option<&Path>,
     signatures: &SignatureDb,
 ) -> Option<(usize, Vec<Finding>)> {
     use std::ffi::c_void;
@@ -185,7 +200,7 @@ fn scan_single_process(
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
-        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE,
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE,
         PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
     };
     use windows_sys::Win32::System::Threading::{
@@ -204,6 +219,16 @@ fn scan_single_process(
     let mut regions_inspected = 0usize;
     let mut findings = Vec::new();
     let mut unbacked_thread_flagged = false;
+
+    // 1. Inspect OS security DLLs for copy-on-write .text patches (AMSI/ETW bypasses, unhooking)
+    //    and inspect the main executable image for hollowing/herpaderping/ghosting (never trusting PEB).
+    inspect_modules_for_patching_and_hollowing(
+        handle,
+        pid,
+        exe_name,
+        image_path,
+        &mut findings,
+    );
     const MAX_REGION_READ: usize = 512 * 1024; // Cap per-region read at 512 KiB for speed.
     const MAX_REGIONS_PER_PROC: usize = 512;
 
@@ -290,8 +315,283 @@ fn scan_single_process(
         }
     }
 
+    let _ = MEM_IMAGE; // Used by inspect_modules_for_patching_and_hollowing.
     unsafe { CloseHandle(handle) };
     Some((regions_inspected, findings))
+}
+
+/// Checks critical OS DLL `.text` sections for copy-on-write modifications via `K32QueryWorkingSetEx`
+/// and checks the main image base for hollowing (`MEM_IMAGE`), herpaderping (`.text` vs disk), and ghosting.
+#[cfg(windows)]
+fn inspect_modules_for_patching_and_hollowing(
+    proc_handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+    exe_name: &str,
+    disk_image_path: Option<&Path>,
+    out: &mut Vec<Finding>,
+) {
+    use std::ffi::{c_void, OsString};
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+        TH32CS_SNAPMODULE,
+    };
+    use windows_sys::Win32::System::Memory::{
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_IMAGE,
+    };
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+
+    #[repr(C)]
+    struct WorkingSetExInfo {
+        virtual_address: *mut c_void,
+        flags: usize,
+    }
+
+    // Security-critical OS DLLs commonly targeted by AMSI/ETW patching and unhooking.
+    const WATCHED_OS_DLLS: &[(&str, u32)] = &[
+        ("amsi.dll", 75),
+        ("ntdll.dll", 70),
+        ("advapi32.dll", 55),
+        ("kernelbase.dll", 55),
+    ];
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return;
+    }
+
+    let exe_lower = exe_name.to_ascii_lowercase();
+    let mut main_mod_base: Option<usize> = None;
+
+    let mut me: MODULEENTRY32W = unsafe { zeroed() };
+    me.dwSize = size_of::<MODULEENTRY32W>() as u32;
+    let mut ok = unsafe { Module32FirstW(snap, &mut me) };
+    while ok != 0 {
+        let name_end = me
+            .szModule
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(me.szModule.len());
+        let mod_name = OsString::from_wide(&me.szModule[..name_end])
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        let path_end = me
+            .szExePath
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(me.szExePath.len());
+        let mod_path = OsString::from_wide(&me.szExePath[..path_end])
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        let base = me.modBaseAddr as usize;
+        if main_mod_base.is_none() && mod_name == exe_lower {
+            main_mod_base = Some(base);
+        }
+
+        // Check watched System32 DLLs for non-shared (copy-on-write) .text code pages.
+        if mod_path.contains("\\system32\\") {
+            if let Some(&(_, score)) = WATCHED_OS_DLLS.iter().find(|&&(d, _)| d == mod_name) {
+                if let Some((text_rva, text_vsz)) = read_remote_text_section(proc_handle, base) {
+                    let page_count = ((text_vsz as usize).saturating_add(4095) / 4096).min(512);
+                    if page_count > 0 {
+                        let mut infos: Vec<WorkingSetExInfo> = (0..page_count)
+                            .map(|p| WorkingSetExInfo {
+                                virtual_address: (base + text_rva as usize + p * 4096)
+                                    as *mut c_void,
+                                flags: 0,
+                            })
+                            .collect();
+                        let cb = (infos.len() * size_of::<WorkingSetExInfo>()) as u32;
+                        let q_ok = unsafe {
+                            K32QueryWorkingSetEx(
+                                proc_handle,
+                                infos.as_mut_ptr() as *mut c_void,
+                                cb,
+                            )
+                        };
+                        if q_ok != 0 {
+                            let flags: Vec<usize> = infos.iter().map(|i| i.flags).collect();
+                            let cow_pages = count_unshared_valid_pages(&flags);
+                            if cow_pages > 0 {
+                                out.push(
+                                    Finding::new(
+                                        "MEM.PATCHED_SYSTEM_DLL",
+                                        Category::MemoryHeuristic,
+                                        score,
+                                        format!(
+                                            "OS DLL '{mod_name}' in '{exe_name}' (pid={pid}) has {cow_pages} non-shared (copy-on-write) .text page(s), indicating in-memory patching (AMSI/ETW bypass or unhooking)"
+                                        ),
+                                    )
+                                    .with_mitre("T1562.001"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ok = unsafe { Module32NextW(snap, &mut me) };
+    }
+    unsafe { CloseHandle(snap) };
+
+    // 2. Corrected Process Hollowing / Herpaderping / Ghosting checks (using kernel QueryFullProcessImageNameW, never PEB).
+    if let Some(base) = main_mod_base {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        let vq = unsafe {
+            VirtualQueryEx(
+                proc_handle,
+                base as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if vq != 0 && mbi.Type != MEM_IMAGE {
+            out.push(
+                Finding::new(
+                    "MEM.PROCESS_HOLLOWING",
+                    Category::MemoryHeuristic,
+                    85,
+                    format!(
+                        "Main module base 0x{base:x} of '{exe_name}' (pid={pid}) is not MEM_IMAGE (type=0x{:x}), indicating process hollowing",
+                        mbi.Type
+                    ),
+                )
+                .with_mitre("T1055.012"),
+            );
+            return;
+        }
+
+        if let Some(disk_path) = disk_image_path {
+            match File::open(disk_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.push(
+                        Finding::new(
+                            "MEM.PROCESS_GHOSTING",
+                            Category::MemoryHeuristic,
+                            75,
+                            format!(
+                                "Backing image '{}' for '{exe_name}' (pid={pid}) is missing on disk (process ghosting / delete-pending execution)",
+                                disk_path.display()
+                            ),
+                        )
+                        .with_mitre("T1055.012"),
+                    );
+                }
+                Ok(mut f) => {
+                    let mut hdr = vec![0u8; 4096];
+                    if let Ok(n) = f.read(&mut hdr) {
+                        if let Some((text_rva, raw_ptr, vsz, rsz)) = parse_pe_text_offsets(&hdr[..n])
+                        {
+                            let cmp_len = (vsz.min(rsz) as usize).min(4096);
+                            if cmp_len >= 256 {
+                                use std::io::{Seek, SeekFrom};
+                                let mut disk_code = vec![0u8; cmp_len];
+                                let mut mem_code = vec![0u8; cmp_len];
+                                let mut read_mem = 0usize;
+                                if f.seek(SeekFrom::Start(raw_ptr as u64)).is_ok()
+                                    && f.read_exact(&mut disk_code).is_ok()
+                                    && unsafe {
+                                        ReadProcessMemory(
+                                            proc_handle,
+                                            (base + text_rva as usize) as *const c_void,
+                                            mem_code.as_mut_ptr() as *mut c_void,
+                                            cmp_len,
+                                            &mut read_mem,
+                                        )
+                                    } != 0
+                                    && read_mem == cmp_len
+                                {
+                                    let diffs = disk_code
+                                        .iter()
+                                        .zip(mem_code.iter())
+                                        .filter(|(a, b)| a != b)
+                                        .count();
+                                    // >25% divergence in .text code section indicates replacement/herpaderping, not normal relocations.
+                                    if diffs * 4 > cmp_len {
+                                        out.push(
+                                            Finding::new(
+                                                "MEM.TEXT_MISMATCH_HERPADERPING",
+                                                Category::MemoryHeuristic,
+                                                80,
+                                                format!(
+                                                    "In-memory .text of '{exe_name}' (pid={pid}) diverges {}/{} bytes from '{}'",
+                                                    diffs,
+                                                    cmp_len,
+                                                    disk_path.display()
+                                                ),
+                                            )
+                                            .with_mitre("T1055.012"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_remote_text_section(
+    proc_handle: windows_sys::Win32::Foundation::HANDLE,
+    base: usize,
+) -> Option<(u32, u32)> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    let mut hdr = [0u8; 4096];
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            proc_handle,
+            base as *const c_void,
+            hdr.as_mut_ptr() as *mut c_void,
+            hdr.len(),
+            &mut got,
+        )
+    };
+    if ok == 0 || got < 0x100 {
+        return None;
+    }
+    let (rva, _raw_ptr, vsz, _rsz) = parse_pe_text_offsets(&hdr[..got])?;
+    Some((rva, vsz))
+}
+
+fn parse_pe_text_offsets(hdr: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    if hdr.len() < 0x40 || &hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
+    if pe_off + 24 > hdr.len() || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sec = u16::from_le_bytes(hdr[pe_off + 6..pe_off + 8].try_into().ok()?) as usize;
+    let opt_sz = u16::from_le_bytes(hdr[pe_off + 20..pe_off + 22].try_into().ok()?) as usize;
+    let sec_off = pe_off + 24 + opt_sz;
+    for i in 0..num_sec.min(64) {
+        let s = sec_off + i * 40;
+        if s + 40 > hdr.len() {
+            break;
+        }
+        let name = &hdr[s..s + 8];
+        if name.starts_with(b".text\0") || name == b".text\0\0\0" {
+            let vsz = u32::from_le_bytes(hdr[s + 8..s + 12].try_into().ok()?);
+            let rva = u32::from_le_bytes(hdr[s + 12..s + 16].try_into().ok()?);
+            let rsz = u32::from_le_bytes(hdr[s + 16..s + 20].try_into().ok()?);
+            let rptr = u32::from_le_bytes(hdr[s + 20..s + 24].try_into().ok()?);
+            return Some((rva, rptr, vsz, rsz));
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -357,6 +657,7 @@ fn collect_thread_start_addresses(target_pid: u32) -> HashSet<usize> {
 fn scan_single_process(
     _pid: u32,
     _exe_name: &str,
+    _image_path: Option<&Path>,
     _signatures: &SignatureDb,
 ) -> Option<(usize, Vec<Finding>)> {
     None

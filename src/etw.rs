@@ -1,13 +1,15 @@
 //! Real-Time Windows ETW Sensor (Kernel-Process + PowerShell ScriptBlock Event 4104, optional Admin mode)
 //! and Windows Scheduled Task XML Persistence Auditor (works without Admin on readable tasks).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use crate::behavior::{evaluate_persistence_entry, BehaviorAlert, PersistenceEntry};
+use crate::behavior::{evaluate_persistence_entry, snapshot_processes, BehaviorAlert, PersistenceEntry};
+use crate::network::evaluate_domain;
 use crate::script::analyze_script_content;
 use crate::verdict::{Category, Finding, Severity};
 
@@ -136,8 +138,100 @@ fn decode_task_xml_bytes(raw: &[u8]) -> String {
     }
 }
 
+/// Rolling bounded cache mapping normalized file paths (or basenames) from `Microsoft-Windows-Kernel-File`
+/// ETW events to the issuing `(pid, epoch_secs)`—solving `ReadDirectoryChangesW`'s missing-PID gap.
+static FILE_PID_CACHE: OnceLock<Mutex<HashMap<String, (u32, u64)>>> = OnceLock::new();
+
+pub fn record_recent_file_pid(path_or_name: &str, pid: u32) {
+    if pid <= 4 || path_or_name.is_empty() {
+        return;
+    }
+    let key = path_or_name.to_ascii_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let map = FILE_PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if guard.len() > 4096 {
+        guard.retain(|_, &mut (_, ts)| now.saturating_sub(ts) <= 30);
+    }
+    guard.insert(key, (pid, now));
+}
+
+/// Looks up the most recent issuing PID recorded for `path` (exact or basename match within `max_age_secs`).
+pub fn lookup_recent_file_pid(path: &Path, max_age_secs: u64) -> Option<u32> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let map = FILE_PID_CACHE.get()?;
+    let guard = map.lock().unwrap();
+    let full = path.to_string_lossy().to_ascii_lowercase();
+    if let Some(&(pid, ts)) = guard.get(&full) {
+        if now.saturating_sub(ts) <= max_age_secs {
+            return Some(pid);
+        }
+    }
+    if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
+        if let Some(&(pid, ts)) = guard.get(&name) {
+            if now.saturating_sub(ts) <= max_age_secs {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates a `Microsoft-Windows-Kernel-Audit-API-Calls` Event 5 (`OpenProcess`) record targeting LSASS
+/// without requiring PPL/Threat-Intelligence ETW.
+pub fn evaluate_lsass_open_event(
+    caller_pid: u32,
+    target_pid: u32,
+    lsass_pid: u32,
+    desired_access: u32,
+) -> Option<BehaviorAlert> {
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PROCESS_VM_WRITE: u32 = 0x0020;
+    const PROCESS_ALL_ACCESS: u32 = 0x001F_0FFF;
+
+    if lsass_pid == 0 || target_pid != lsass_pid || caller_pid <= 4 || caller_pid == lsass_pid {
+        return None;
+    }
+    let dangerous = (desired_access & (PROCESS_VM_READ | PROCESS_VM_WRITE)) != 0
+        || (desired_access & PROCESS_ALL_ACCESS) == PROCESS_ALL_ACCESS;
+    if !dangerous {
+        return None;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(BehaviorAlert {
+        timestamp: ts,
+        source: "etw_kernel_audit",
+        pid: Some(caller_pid),
+        subject: format!("LSASS OpenProcess Access (caller_pid={caller_pid})"),
+        detail_line: format!(
+            "target_pid={target_pid} desired_access=0x{desired_access:08x}"
+        ),
+        score: 85,
+        severity: Severity::Malicious,
+        findings: vec![Finding::new(
+            "ETW.LSASS_OPEN_PROCESS",
+            Category::Behavior,
+            85,
+            format!(
+                "Process pid={caller_pid} requested dangerous access mask 0x{desired_access:08x} on lsass.exe (pid={lsass_pid})"
+            ),
+        )
+        .with_mitre("T1003.001")],
+        terminated: false,
+    })
+}
+
 /// Evaluates normalized driverless ETW events (WMI persistence 5861, BITS 3/16403,
-/// in-memory .NET assembly load 151, or PowerShell ScriptBlock 4104).
+/// in-memory .NET assembly load 151, DNS-Client 3008/3020, or PowerShell ScriptBlock 4104).
 pub fn evaluate_etw_event(
     provider: &str,
     event_id: u16,
@@ -237,6 +331,24 @@ pub fn evaluate_etw_event(
                     "Known offensive C# assembly loaded into .NET runtime",
                 )
                 .with_mitre("T1620")],
+                terminated: false,
+            })
+        }
+        ("dns_client", 3008 | 3020) => {
+            // Extract first domain-like token from DNS-Client ETW query record and run DGA scoring.
+            let candidate = text_payload
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+                .find(|tok| tok.contains('.') && tok.len() >= 6 && tok.len() <= 253)?;
+            let dom_alert = evaluate_domain(candidate, &[])?;
+            Some(BehaviorAlert {
+                timestamp: ts,
+                source: "etw_dns",
+                pid: Some(pid),
+                subject: format!("Suspicious DNS Query '{}' (pid={pid})", dom_alert.domain),
+                detail_line: dom_alert.domain,
+                score: dom_alert.score,
+                severity: dom_alert.severity,
+                findings: dom_alert.findings,
                 terminated: false,
             })
         }
@@ -364,6 +476,37 @@ where
         data3: 0x4E12,
         data4: [0x93, 0x1B, 0xD9, 0xCC, 0x2E, 0xEE, 0x27, 0xE4],
     };
+    // Microsoft-Windows-Kernel-File {EDD08927-9CC4-4E65-B970-C2560FB5C289}
+    const KERNEL_FILE_GUID: GUID = GUID {
+        data1: 0xEDD08927,
+        data2: 0x9CC4,
+        data3: 0x4E65,
+        data4: [0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89],
+    };
+    // Microsoft-Windows-Kernel-Audit-API-Calls {E02A841C-75A3-4FA7-AFC8-AE09CF9B7F23}
+    const KERNEL_AUDIT_GUID: GUID = GUID {
+        data1: 0xE02A841C,
+        data2: 0x75A3,
+        data3: 0x4FA7,
+        data4: [0xAF, 0xC8, 0xAE, 0x09, 0xCF, 0x9B, 0x7F, 0x23],
+    };
+    // Microsoft-Windows-DNS-Client {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
+    const DNS_CLIENT_GUID: GUID = GUID {
+        data1: 0x1C95126E,
+        data2: 0x7EEA,
+        data3: 0x49A9,
+        data4: [0xA3, 0xFE, 0xA3, 0x78, 0xB0, 0x3D, 0xDB, 0x4D],
+    };
+
+    static LSASS_PID: AtomicU32 = AtomicU32::new(0);
+    if let Ok(procs) = snapshot_processes() {
+        if let Some(lsass) = procs
+            .iter()
+            .find(|p| p.exe_name.eq_ignore_ascii_case("lsass.exe"))
+        {
+            LSASS_PID.store(lsass.pid, Ordering::Relaxed);
+        }
+    }
 
     static ETW_CB: OnceLock<std::sync::Mutex<Option<Arc<dyn Fn(BehaviorAlert) + Send + Sync>>>> =
         OnceLock::new();
@@ -394,13 +537,16 @@ where
         return Err(format!("StartTraceW failed (Win32 error {st})"));
     }
 
-    // Enable driverless ETW providers (PowerShell 4103/4104, Kernel-Process 1/5, WMI 5861, BITS 3/16403, .NET 151).
+    // Enable driverless ETW providers (PowerShell, Kernel-Process, WMI, BITS, .NET, Kernel-File, Kernel-Audit, DNS-Client).
     for &(guid, keywords) in &[
         (PS_GUID, 0x0000_0000_0000_0001u64),
-        (KERNEL_PROC_GUID, 0x50u64), // Process (0x10) + Image Load (0x40)
+        (KERNEL_PROC_GUID, 0x50u64),       // Process (0x10) + Image Load (0x40)
         (WMI_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
         (BITS_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
         (DOTNET_GUID, 0x0000_0000_0000_0008u64), // LoaderKeyword (Assembly Load)
+        (KERNEL_FILE_GUID, 0x0000_0000_0000_0A90u64), // Name(0x10) + Create(0x80) + Rename(0x200) + Delete(0x800)
+        (KERNEL_AUDIT_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
+        (DNS_CLIENT_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
     ] {
         let _ = unsafe {
             EnableTraceEx2(
@@ -425,26 +571,58 @@ where
         let pid = rec.EventHeader.ProcessId;
         let prov_d1 = rec.EventHeader.ProviderId.data1;
 
+        if rec.UserData.is_null() || rec.UserDataLength < 8 {
+            return;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
+        };
+
+        // 1. Microsoft-Windows-Kernel-Audit-API-Calls Event 5 (OpenProcess): binary [target_pid:u32][desired_access:u32].
+        if prov_d1 == 0xE02A841C && event_id == 5 && bytes.len() >= 8 {
+            let target_pid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let desired_access = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let lsass_pid = LSASS_PID.load(Ordering::Relaxed);
+            if let Some(alert) =
+                evaluate_lsass_open_event(pid, target_pid, lsass_pid, desired_access)
+            {
+                if let Some(slot) = ETW_CB.get() {
+                    if let Some(cb) = slot.lock().unwrap().as_ref() {
+                        cb(alert);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Microsoft-Windows-Kernel-File: record issuing PID -> filename for ransomware/watcher attribution.
+        if prov_d1 == 0xEDD08927 {
+            if let Some(name) = extract_utf16_path_hint(bytes) {
+                record_recent_file_pid(&name, pid);
+            }
+            return;
+        }
+
         let provider_tag = match prov_d1 {
             0xA0C1853B => "powershell",
             0x1418EF04 => "wmi",
             0xEF1CC15B => "bits",
             0xE13C0D23 => "dotnet",
+            0x1C95126E => "dns_client",
             _ => return,
         };
 
         if !matches!(
             (provider_tag, event_id),
-            ("powershell", 4103 | 4104) | ("wmi", 5861) | ("bits", 3 | 16403) | ("dotnet", 151)
-        ) || rec.UserData.is_null()
-            || rec.UserDataLength < 8
-        {
+            ("powershell", 4103 | 4104)
+                | ("wmi", 5861)
+                | ("bits", 3 | 16403)
+                | ("dotnet", 151)
+                | ("dns_client", 3008 | 3020)
+        ) {
             return;
         }
 
-        let bytes = unsafe {
-            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
-        };
         let u16s: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -532,4 +710,174 @@ fn stop_etw_session(session_name: &str, trace_handle: u64) {
 
 pub fn default_tasks_dir() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\Tasks")
+}
+
+#[cfg(windows)]
+fn extract_utf16_path_hint(bytes: &[u8]) -> Option<String> {
+    let u16s: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    // Locate a `\Device\` or `:\` path substring inside the ETW binary payload.
+    let s = String::from_utf16_lossy(&u16s);
+    let candidate = s
+        .split('\0')
+        .find(|part| part.contains('\\') && part.len() >= 6 && part.len() <= 512)?;
+    let trimmed = candidate.trim();
+    if let Some(idx) = trimmed.rfind('\\') {
+        let base = &trimmed[idx + 1..];
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+/// Status of Microsoft Sysinternals Sysmon (user-installed; Rubber never bundles Sysmon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysmonStatus {
+    Running,
+    InstalledStopped,
+    NotInstalled,
+}
+
+impl SysmonStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SysmonStatus::Running => "running",
+            SysmonStatus::InstalledStopped => "installed (stopped)",
+            SysmonStatus::NotInstalled => "not installed",
+        }
+    }
+}
+
+/// Detects whether the user has Sysinternals Sysmon (`Sysmon64` or `Sysmon`) installed via SCM (non-admin).
+#[cfg(windows)]
+pub fn detect_sysmon_status() -> SysmonStatus {
+    use std::mem::zeroed;
+    use std::ptr::null;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    };
+
+    let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return SysmonStatus::NotInstalled;
+    }
+    let mut result = SysmonStatus::NotInstalled;
+    for svc_name in ["Sysmon64", "Sysmon"] {
+        let w: Vec<u16> = svc_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe { OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_STATUS) };
+        if !h.is_null() {
+            let mut st: SERVICE_STATUS = unsafe { zeroed() };
+            let ok = unsafe { QueryServiceStatus(h, &mut st) };
+            unsafe { CloseServiceHandle(h) };
+            if ok != 0 && st.dwCurrentState == SERVICE_RUNNING {
+                result = SysmonStatus::Running;
+            } else {
+                result = SysmonStatus::InstalledStopped;
+            }
+            break;
+        }
+    }
+    unsafe { CloseServiceHandle(scm) };
+    result
+}
+
+#[cfg(not(windows))]
+pub fn detect_sysmon_status() -> SysmonStatus {
+    SysmonStatus::NotInstalled
+}
+
+/// Generates an opinionated Sysmon XML config (schema 4.90) using Event ID 27 (`FileBlockExecutable`)
+/// to block script/Office hosts from dropping PE files into user-writable drop zones, plus LSASS & hollowing telemetry.
+pub fn generate_sysmon_config_xml() -> &'static str {
+    r#"<Sysmon schemaversion="4.90">
+  <HashAlgorithms>sha256,imphash</HashAlgorithms>
+  <EventFiltering>
+    <!-- Event ID 27: Ring-0 pre-write PE blocking via Microsoft-signed SysmonDrv -->
+    <RuleGroup name="RubberCoPilot_FileBlockExecutable" groupRelation="or">
+      <FileBlockExecutable onmatch="include">
+        <Rule name="Block_ScriptHost_PE_Drop_Temp" groupRelation="and">
+          <Image condition="end with">powershell.exe</Image>
+          <TargetFilename condition="contains">\AppData\Local\Temp\</TargetFilename>
+        </Rule>
+        <Rule name="Block_Mshta_PE_Drop" groupRelation="and">
+          <Image condition="end with">mshta.exe</Image>
+          <TargetFilename condition="contains">\Users\</TargetFilename>
+        </Rule>
+        <Rule name="Block_WScript_PE_Drop" groupRelation="and">
+          <Image condition="end with">wscript.exe</Image>
+          <TargetFilename condition="contains">\Users\</TargetFilename>
+        </Rule>
+        <Rule name="Block_Office_PE_Drop" groupRelation="and">
+          <Image condition="end with">WINWORD.EXE</Image>
+          <TargetFilename condition="contains">\Users\</TargetFilename>
+        </Rule>
+      </FileBlockExecutable>
+    </RuleGroup>
+    <!-- Event ID 10: LSASS credential dump access visibility -->
+    <RuleGroup name="RubberCoPilot_LsassAccess" groupRelation="or">
+      <ProcessAccess onmatch="include">
+        <TargetImage condition="is">C:\Windows\system32\lsass.exe</TargetImage>
+      </ProcessAccess>
+    </RuleGroup>
+    <!-- Event ID 25: Process hollowing & herpaderping visibility -->
+    <RuleGroup name="RubberCoPilot_ProcessTampering" groupRelation="or">
+      <ProcessTampering onmatch="include">
+        <Type condition="is">Image is replaced</Type>
+        <Type condition="is">Image is locked for access</Type>
+      </ProcessTampering>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>
+"#
+}
+
+/// Checks whether Windows LSASS Protected Process Light (`RunAsPPL`) is enabled in the registry (non-admin read).
+#[cfg(windows)]
+pub fn query_lsass_run_as_ppl() -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_DWORD,
+    };
+
+    let sub: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Lsa"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "RunAsPPL"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return false;
+    }
+    let mut ty = 0u32;
+    let mut data = 0u32;
+    let mut sz = 4u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null(),
+            &mut ty,
+            (&mut data as *mut u32) as *mut u8,
+            &mut sz,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    ok == ERROR_SUCCESS && ty == REG_DWORD && data >= 1
+}
+
+#[cfg(not(windows))]
+pub fn query_lsass_run_as_ppl() -> bool {
+    false
 }

@@ -1125,8 +1125,31 @@ pub fn find_locking_pids(_paths: &[PathBuf]) -> Vec<(u32, String)> {
 }
 
 fn freeze_locking_processes(paths: &[PathBuf]) -> Vec<u32> {
+    let mut candidates: HashMap<u32, String> = find_locking_pids(paths).into_iter().collect();
+
+    // Fuse Microsoft-Windows-Kernel-File ETW issuing-PID attribution (catches fast-closing ransomware).
+    let mut etw_pids = Vec::new();
+    for p in paths {
+        if let Some(pid) = crate::etw::lookup_recent_file_pid(p, 10) {
+            if !candidates.contains_key(&pid) {
+                etw_pids.push(pid);
+            }
+        }
+    }
+    if !etw_pids.is_empty() {
+        if let Ok(procs) = crate::behavior::snapshot_processes() {
+            for proc_info in procs {
+                if etw_pids.contains(&proc_info.pid) {
+                    candidates
+                        .entry(proc_info.pid)
+                        .or_insert(proc_info.exe_name);
+                }
+            }
+        }
+    }
+
     let mut frozen = Vec::new();
-    for (pid, name) in find_locking_pids(paths) {
+    for (pid, name) in candidates {
         if !is_protected_process(pid, &name) && suspend_process(pid, &name).is_ok() {
             frozen.push(pid);
         }

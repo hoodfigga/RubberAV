@@ -9,16 +9,17 @@ use rubber::exclusions::parse_sha256_hex;
 use rubber::signatures::{decode_eicar_for_test, SYNTHETIC_TEST_MARKER_PARTS};
 use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
-    evaluate_connection, evaluate_domain, evaluate_persistence_entry, evaluate_process,
-    generate_rule_keypair, harden_directory_acl, install_service, load_rules_dir,
-    query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
-    snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
-    start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
-    uninstall_service, verify_or_seal_binary_integrity, verify_rules_file, BackupVault,
-    BehaviorConfig, BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus,
-    LoadedRulePack, PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard,
-    RealtimeShield, ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus,
-    WatchConfig, DEFAULT_RETENTION_SECS,
+    detect_sysmon_status, evaluate_connection, evaluate_domain, evaluate_persistence_entry,
+    evaluate_process, generate_rule_keypair, generate_sysmon_config_xml, harden_directory_acl,
+    install_service, load_rules_dir, query_lsass_run_as_ppl, query_service_status,
+    run_as_windows_service, scan_process_memory, sign_rules_file, snapshot_dns_cache,
+    snapshot_processes, snapshot_tcp_connections, start_dashboard, start_dashboard_with_stores,
+    start_etw_sensor, start_service, stop_service, test_rules_dir, uninstall_service,
+    verify_or_seal_binary_integrity, verify_rules_file, BackupVault, BehaviorConfig,
+    BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus, LoadedRulePack,
+    PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard, RealtimeShield,
+    ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus, WatchConfig,
+    WfpBlocker, DEFAULT_RETENTION_SECS,
 };
 
 static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
@@ -38,6 +39,8 @@ fn main() -> ExitCode {
         "ps" => run_ps_audit(&args[1..]),
         "memscan" => run_memscan(&args[1..]),
         "net" => run_net_audit(&args[1..]),
+        "wfp" => run_wfp(&args[1..]),
+        "sysmon" => run_sysmon(&args[1..]),
         "tasks" => run_tasks_audit(&args[1..]),
         "rules" => run_rules(&args[1..]),
         "service" => run_service(&args[1..]),
@@ -57,15 +60,17 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Rubber v1.2.0 (Open-source user-mode Windows antivirus)\n\
+        "Rubber v1.3.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
-           rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
+           rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--wfp-block] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
            rubber scan <path> [--quarantine] [--rules <dir>] [--pubkey <file>] [--json] [--all]\n                     [--threads N] [--max-depth N] [--no-archives] [--cache <path> | --no-cache]\n                     [--no-verify] [--vault <dir>] [--exclusions <path>]\n  \
            rubber watch [dir1 dir2 ...] [--quarantine] [--debounce-ms N] [--no-recursive] [--json] [--all]\n  \
            rubber monitor [--interval-ms N] [--terminate] [--audit-existing] [--no-registry] [--json]\n  \
            rubber ps [--json] [--all]\n  \
            rubber memscan [--pid <pid>] [--include-jit] [--rules <dir>] [--json]\n  \
            rubber net [--json] [--all] [--rules <dir>]\n  \
+           rubber wfp <block-ip <ipv4> | isolate-app <exe_path>> (dynamic Ring-0 session; Ctrl+C releases)\n  \
+           rubber sysmon <status | config>\n  \
            rubber tasks [--dir <path>] [--json]\n  \
            rubber rules <list | test [dir] [--pubkey <pub>] | keygen <dir> | sign <file> --key <priv> | verify <file> --pubkey <pub> | import-csv <file> [--source <name>]>\n  \
            rubber service <status | install | uninstall | start | stop | run>\n  \
@@ -606,6 +611,88 @@ fn run_net_audit(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_wfp(args: &[String]) -> ExitCode {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!("Usage: rubber wfp <block-ip <ipv4> | isolate-app <exe_path>>");
+        return ExitCode::from(2);
+    };
+    let Some(target) = args.get(1) else {
+        eprintln!("Missing target argument for `rubber wfp {action}`");
+        return ExitCode::from(2);
+    };
+
+    let mut blocker = match WfpBlocker::open_dynamic() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("WFP dynamic session failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let filter_id = match action {
+        "block-ip" => {
+            let Ok(ip) = target.parse::<std::net::Ipv4Addr>() else {
+                eprintln!("Invalid IPv4 address '{target}'");
+                return ExitCode::from(2);
+            };
+            match blocker.block_remote_ipv4(ip, "CLI dynamic block") {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        "isolate-app" => match blocker.isolate_app(Path::new(target), "CLI dynamic isolation") {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        other => {
+            eprintln!("Unknown wfp action '{other}'. Expected `block-ip` or `isolate-app`.");
+            return ExitCode::from(2);
+        }
+    };
+
+    CTRL_C_PRESSED.store(false, Ordering::SeqCst);
+    install_ctrl_c_handler();
+    println!(
+        "WFP dynamic Ring-0 filter ACTIVE (id={filter_id}, action={action}, target={target}).\n\
+         Loopback and Rubber self-exemptions installed. Press Ctrl+C to release automatically."
+    );
+    while !CTRL_C_PRESSED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(blocker);
+    println!("\nWFP dynamic session closed; all filters auto-removed.");
+    ExitCode::SUCCESS
+}
+
+fn run_sysmon(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("status") | None => {
+            let st = detect_sysmon_status();
+            println!("Sysmon Co-Pilot status : {}", st.as_str());
+            if st == rubber::SysmonStatus::NotInstalled {
+                println!(
+                    "Tip: Install Microsoft Sysinternals Sysmon separately, then apply `rubber sysmon config > sysmon_rubber.xml` with `sysmon64 -c sysmon_rubber.xml` for Ring-0 Event 27 PE drop blocking."
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Some("config") => {
+            print!("{}", generate_sysmon_config_xml());
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("Unknown sysmon subcommand '{other}'. Expected `status` or `config`.");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn run_memscan(args: &[String]) -> ExitCode {
     let mut target_pid: Option<u32> = None;
     let mut include_jit = false;
@@ -766,6 +853,7 @@ fn run_protect(args: &[String]) -> ExitCode {
     let mut auto_rollback = true;
     let mut freeze_offenders = false;
     let mut auto_terminate = false;
+    let mut wfp_block = false;
     let mut json_mode = false;
     let mut ui_port: Option<u16> = None;
 
@@ -776,6 +864,7 @@ fn run_protect(args: &[String]) -> ExitCode {
             "--freeze" => freeze_offenders = true,
             "--no-rollback" => auto_rollback = false,
             "--terminate" => auto_terminate = true,
+            "--wfp-block" => wfp_block = true,
             "--json" => json_mode = true,
             "--rules" => {
                 i += 1;
@@ -826,7 +915,7 @@ fn run_protect(args: &[String]) -> ExitCode {
     let data_dir = default_data_dir();
     let _ = harden_directory_acl(&data_dir);
 
-    let (engine_raw, _, _) = match build_engine_with_rules(
+    let (engine_raw, loaded_pack, _) = match build_engine_with_rules(
         &rules_dir,
         pubkey_path.as_deref(),
         &default_feed_db_path(),
@@ -838,6 +927,35 @@ fn run_protect(args: &[String]) -> ExitCode {
         }
     };
     let engine = Arc::new(engine_raw);
+
+    // Optional Ring-0 dynamic WFP session: enforces external `ip` block rules in inbox tcpip.sys while running.
+    let _wfp_session = if wfp_block {
+        match WfpBlocker::open_dynamic() {
+            Ok(mut blocker) => {
+                let mut count = 0usize;
+                for rule in &loaded_pack.ip_rules {
+                    if blocker.block_remote_ipv4(rule.ip, &rule.rule_id).is_ok() {
+                        count += 1;
+                    }
+                }
+                if !json_mode {
+                    println!(
+                        "  wfp-blocker : ACTIVE (dynamic session, {} IP block filter(s) installed)",
+                        count
+                    );
+                }
+                Some(blocker)
+            }
+            Err(msg) => {
+                if !json_mode {
+                    println!("  wfp-blocker : {msg}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let cache_path = default_cache_path();
     let vault_dir = default_vault_dir();
@@ -1272,6 +1390,20 @@ fn run_doctor(args: &[String]) -> ExitCode {
         .map(|s| s.as_str().to_string())
         .unwrap_or_else(|e| format!("error ({e})"));
     println!("Windows Service : {} ({})", rubber::SERVICE_NAME, svc);
+    let lsass_ppl = query_lsass_run_as_ppl();
+    println!(
+        "LSASS PPL       : {}",
+        if lsass_ppl {
+            "ENABLED (RunAsPPL=1)"
+        } else {
+            "disabled (recommended: enable HKLM\\...\\Lsa\\RunAsPPL=1)"
+        }
+    );
+    let sysmon = detect_sysmon_status();
+    println!(
+        "Sysmon Co-Pilot : {} (run `rubber sysmon config` for Event 27 PE-block XML)",
+        sysmon.as_str()
+    );
 
     let (rules_info, feed_info) =
         match build_engine_with_rules(&default_rules_dir(), None, &default_feed_db_path()) {
