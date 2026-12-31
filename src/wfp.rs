@@ -12,6 +12,9 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use crate::behavior::is_protected_process;
+use crate::util::is_unc_or_device_path;
+#[cfg(windows)]
+use crate::util::to_wide_str as to_wide;
 
 #[derive(Debug, Clone)]
 pub struct WfpRuleRecord {
@@ -31,23 +34,33 @@ pub fn validate_block_ip(ip: Ipv4Addr) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates that an executable path is safe to network-isolate (never critical Windows OS binaries or rubber.exe).
+/// Validates that an executable path is safe to network-isolate (never UNC/device, symlinks to OS binaries, or rubber.exe).
 pub fn validate_isolate_app(exe_path: &Path) -> Result<PathBuf, String> {
-    let fname = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("Invalid executable path '{}'", exe_path.display()))?;
-    if is_protected_process(u32::MAX, fname) {
+    if is_unc_or_device_path(exe_path) {
         return Err(format!(
-            "Refused to network-isolate protected system or self binary '{fname}'"
+            "Refused to network-isolate UNC or device path '{}'",
+            exe_path.display()
         ));
     }
+    let resolved = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    for candidate in [exe_path, resolved.as_path()] {
+        let fname = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Invalid executable path '{}'", exe_path.display()))?;
+        if is_protected_process(u32::MAX, fname) {
+            return Err(format!(
+                "Refused to network-isolate protected system or self binary '{fname}'"
+            ));
+        }
+    }
     if let Ok(cur) = std::env::current_exe() {
-        if cur
+        let cur_canon = std::fs::canonicalize(&cur).unwrap_or(cur);
+        if cur_canon
             .to_string_lossy()
-            .eq_ignore_ascii_case(&exe_path.to_string_lossy())
+            .eq_ignore_ascii_case(&resolved.to_string_lossy())
         {
-            return Err("Refused to network-isolate Rubber's own executable".to_string());
+            return Err("Refused to network-isolate RubberAV's own executable".to_string());
         }
     }
     Ok(exe_path.to_path_buf())
@@ -140,46 +153,61 @@ impl WfpBlocker {
         Ok(blocker)
     }
 
-    fn add_loopback_permit(&mut self) -> Result<u64, String> {
+    fn add_ipv4_rule(
+        &mut self,
+        addr: u32,
+        mask: u32,
+        name: &str,
+        desc: &str,
+        permit: bool,
+    ) -> Result<u64, String> {
         use std::mem::zeroed;
         use std::ptr::null_mut;
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
         use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-            FwpmFilterAdd0, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-            FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT,
-            FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+            FwpmFilterAdd0, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
+            FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_BLOCK,
+            FWP_ACTION_PERMIT, FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
         };
 
-        let mut addr_mask = FWP_V4_ADDR_AND_MASK {
-            addr: u32::from_be_bytes([127, 0, 0, 0]),
-            mask: u32::from_be_bytes([255, 0, 0, 0]),
-        };
+        let mut addr_mask = FWP_V4_ADDR_AND_MASK { addr, mask };
         let mut cond: FWPM_FILTER_CONDITION0 = unsafe { zeroed() };
         cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
         cond.matchType = FWP_MATCH_EQUAL;
         cond.conditionValue.r#type = FWP_V4_ADDR_MASK;
         cond.conditionValue.Anonymous.v4AddrMask = &mut addr_mask;
 
-        let mut name = to_wide("RubberAV Permit Loopback");
+        let mut name_w = to_wide(name);
+        let mut desc_w = to_wide(desc);
         let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
         filter.displayData = FWPM_DISPLAY_DATA0 {
-            name: name.as_mut_ptr(),
-            description: name.as_mut_ptr(),
+            name: name_w.as_mut_ptr(),
+            description: desc_w.as_mut_ptr(),
         };
         filter.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
         filter.subLayerKey = self.sublayer_key;
         filter.weight.r#type = FWP_UINT8;
-        filter.weight.Anonymous.uint8 = 15; // Highest priority inside sublayer.
-        filter.action.r#type = FWP_ACTION_PERMIT;
+        filter.weight.Anonymous.uint8 = if permit { 15 } else { 10 };
+        filter.action.r#type = if permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };
         filter.numFilterConditions = 1;
         filter.filterCondition = &mut cond;
 
         let mut filter_id = 0u64;
         let st = unsafe { FwpmFilterAdd0(self.engine, &filter, null_mut(), &mut filter_id) };
         if st != ERROR_SUCCESS {
-            return Err(format!("Failed installing loopback permit (0x{st:08x})"));
+            return Err(format!("FwpmFilterAdd0({name}) failed (0x{st:08x})"));
         }
         Ok(filter_id)
+    }
+
+    fn add_loopback_permit(&mut self) -> Result<u64, String> {
+        self.add_ipv4_rule(
+            u32::from_be_bytes([127, 0, 0, 0]),
+            u32::from_be_bytes([255, 0, 0, 0]),
+            "RubberAV Permit Loopback",
+            "Mandatory loopback safety exemption",
+            true,
+        )
     }
 
     fn add_app_permit(&mut self, exe_path: &Path, label: &str) -> Result<u64, String> {
@@ -189,45 +217,13 @@ impl WfpBlocker {
     /// Installs a dynamic Ring-0 outbound block filter for a remote IPv4 address.
     pub fn block_remote_ipv4(&mut self, ip: Ipv4Addr, label: &str) -> Result<u64, String> {
         validate_block_ip(ip)?;
-        use std::mem::zeroed;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-        use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-            FwpmFilterAdd0, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
-            FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_BLOCK,
-            FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-        };
-
-        let mut addr_mask = FWP_V4_ADDR_AND_MASK {
-            addr: u32::from_be_bytes(ip.octets()),
-            mask: 0xFFFF_FFFF,
-        };
-        let mut cond: FWPM_FILTER_CONDITION0 = unsafe { zeroed() };
-        cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-        cond.matchType = FWP_MATCH_EQUAL;
-        cond.conditionValue.r#type = FWP_V4_ADDR_MASK;
-        cond.conditionValue.Anonymous.v4AddrMask = &mut addr_mask;
-
-        let mut name = to_wide(&format!("RubberAV Block IP {ip}"));
-        let mut desc = to_wide(label);
-        let mut filter: FWPM_FILTER0 = unsafe { zeroed() };
-        filter.displayData = FWPM_DISPLAY_DATA0 {
-            name: name.as_mut_ptr(),
-            description: desc.as_mut_ptr(),
-        };
-        filter.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-        filter.subLayerKey = self.sublayer_key;
-        filter.weight.r#type = FWP_UINT8;
-        filter.weight.Anonymous.uint8 = 10;
-        filter.action.r#type = FWP_ACTION_BLOCK;
-        filter.numFilterConditions = 1;
-        filter.filterCondition = &mut cond;
-
-        let mut filter_id = 0u64;
-        let st = unsafe { FwpmFilterAdd0(self.engine, &filter, null_mut(), &mut filter_id) };
-        if st != ERROR_SUCCESS {
-            return Err(format!("FwpmFilterAdd0 failed for {ip} (0x{st:08x})"));
-        }
+        let filter_id = self.add_ipv4_rule(
+            u32::from_be_bytes(ip.octets()),
+            0xFFFF_FFFF,
+            &format!("RubberAV Block IP {ip}"),
+            label,
+            false,
+        )?;
         self.active.insert(
             filter_id,
             WfpRuleRecord {
@@ -375,9 +371,4 @@ impl WfpBlocker {
     pub fn active_rules(&self) -> Vec<WfpRuleRecord> {
         Vec::new()
     }
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

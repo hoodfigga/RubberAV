@@ -231,8 +231,8 @@ impl SignatureDb {
                 detail.as_str(),
             ));
         }
-        if let Some(ref feed) = self.feed_db {
-            if let Some(label) = feed.lookup(digest) {
+        if let Some(ref feed) = self.feed_db
+            && let Some(label) = feed.lookup(digest) {
                 return Some(Finding::new(
                     "SIG.EXTERNAL_HASH_FEED",
                     Category::Signature,
@@ -240,7 +240,6 @@ impl SignatureDb {
                     format!("Matched external SHA-256 threat feed ({label})"),
                 ));
             }
-        }
         None
     }
 
@@ -272,6 +271,7 @@ impl SignatureDb {
         let mut matched = vec![false; self.pattern_rules.len()];
         let mut buf = [0u8; 64 * 1024];
         let mut tail: Vec<u8> = Vec::with_capacity(256);
+        let mut window: Vec<u8> = Vec::with_capacity(256);
         let overlap = 128usize;
         let mut total_bytes = 0u64;
 
@@ -283,20 +283,16 @@ impl SignatureDb {
             total_bytes += n as u64;
             hasher.update(&buf[..n]);
 
-            if tail.is_empty() {
-                for mat in self.ac.find_iter(&buf[..n]) {
-                    matched[mat.pattern().as_usize()] = true;
-                }
-            } else {
-                let mut window = Vec::with_capacity(tail.len() + n.min(overlap));
+            if !tail.is_empty() {
+                window.clear();
                 window.extend_from_slice(&tail);
                 window.extend_from_slice(&buf[..n.min(overlap)]);
                 for mat in self.ac.find_iter(&window) {
                     matched[mat.pattern().as_usize()] = true;
                 }
-                for mat in self.ac.find_iter(&buf[..n]) {
-                    matched[mat.pattern().as_usize()] = true;
-                }
+            }
+            for mat in self.ac.find_iter(&buf[..n]) {
+                matched[mat.pattern().as_usize()] = true;
             }
 
             tail.clear();

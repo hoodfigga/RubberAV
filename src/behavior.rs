@@ -9,9 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::script::extract_decoded_base64;
+use crate::util::{findings_to_json, now_epoch_secs, score_findings};
+#[cfg(windows)]
+use crate::util::{to_wide_str, wide_cstr_to_string};
 use crate::verdict::{json_escape, Category, Finding, Severity};
 
 #[derive(Debug, Clone)]
@@ -46,10 +49,8 @@ pub struct BehaviorAlert {
 
 impl BehaviorAlert {
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(280);
-        out.push('{');
-        out.push_str(&format!(
-            "\"timestamp\":{},\"source\":\"{}\",\"pid\":{},\"subject\":\"{}\",\"detail_line\":\"{}\",\"score\":{},\"severity\":\"{}\",\"terminated\":{},\"findings\":[",
+        format!(
+            "{{\"timestamp\":{},\"source\":\"{}\",\"pid\":{},\"subject\":\"{}\",\"detail_line\":\"{}\",\"score\":{},\"severity\":\"{}\",\"terminated\":{},\"findings\":{}}}",
             self.timestamp,
             self.source,
             self.pid
@@ -60,25 +61,8 @@ impl BehaviorAlert {
             self.score,
             self.severity.as_str(),
             self.terminated,
-        ));
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
-                json_escape(&f.rule_id),
-                f.category.as_str(),
-                f.score,
-                f.mitre
-                    .as_deref()
-                    .map(|m| format!("\"{}\"", json_escape(m)))
-                    .unwrap_or_else(|| "null".to_string()),
-                json_escape(&f.detail),
-            ));
-        }
-        out.push_str("]}");
-        out
+            findings_to_json(&self.findings, true),
+        )
     }
 }
 
@@ -222,9 +206,12 @@ pub fn evaluate_process(proc_info: &ProcessInfo) -> Option<BehaviorAlert> {
         }
         evaluate_command_line(&exe, &normalized, &eval_lower, "", &mut findings);
 
-        // Decode PowerShell/script Base64 command-line payloads and re-evaluate!
+        // Decode PowerShell/script Base64 command-line payloads (including short `-e`/`-ec`/`-en`) and re-evaluate!
         if matches!(exe.as_str(), "powershell.exe" | "pwsh.exe" | "cmd.exe")
             || eval_lower.contains("-enc")
+            || eval_lower.contains(" -ec ")
+            || eval_lower.contains(" -en ")
+            || eval_lower.contains(" -e ")
             || eval_lower.contains("frombase64string")
         {
             for decoded in extract_decoded_base64(&normalized) {
@@ -269,10 +256,7 @@ pub fn evaluate_process(proc_info: &ProcessInfo) -> Option<BehaviorAlert> {
         return None;
     }
 
-    let score: u32 = findings
-        .iter()
-        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-        .min(100);
+    let score = score_findings(&findings);
     let severity = Severity::from_score(score);
 
     Some(BehaviorAlert {
@@ -365,10 +349,7 @@ pub fn evaluate_persistence_entry(entry: &PersistenceEntry) -> BehaviorAlert {
         }
     }
 
-    let score: u32 = findings
-        .iter()
-        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-        .min(100);
+    let score = score_findings(&findings);
     let severity = Severity::from_score(score);
 
     BehaviorAlert {
@@ -384,10 +365,11 @@ pub fn evaluate_persistence_entry(entry: &PersistenceEntry) -> BehaviorAlert {
     }
 }
 
-/// Strips `cmd.exe` caret escapes (`p^o^w^e^r^s^h^e^l^l`) and quote-splicing (`c"e"r"t"u"t"i"l`),
-/// returning `(normalized_cmdline, obfuscation_score)`.
+/// Strips `cmd.exe` caret escapes (`p^o^w^e^r^s^h^e^l^l`), PowerShell backticks (``i`e`x``),
+/// and quote-splicing (`c"e"r"t"u"t"i"l`), returning `(normalized_cmdline, obfuscation_score)`.
 pub fn normalize_cmd_obfuscation(cmd: &str) -> (String, u32) {
     let caret_count = cmd.bytes().filter(|&b| b == b'^').count();
+    let backtick_count = cmd.bytes().filter(|&b| b == b'`').count();
     let env_slice = cmd.contains(":~") && cmd.contains('%');
 
     let mut deobf = String::with_capacity(cmd.len());
@@ -399,6 +381,10 @@ pub fn normalize_cmd_obfuscation(cmd: &str) -> (String, u32) {
         if ch == '^' && i + 1 < chars.len() {
             deobf.push(chars[i + 1]);
             i += 2;
+            continue;
+        }
+        if ch == '`' && i + 1 < chars.len() && !matches!(chars[i + 1], '\r' | '\n') {
+            i += 1;
             continue;
         }
         // Detect quote-splicing inside a single word token (e.g. `c"e"r"t"u"t"i"l`).
@@ -417,7 +403,7 @@ pub fn normalize_cmd_obfuscation(cmd: &str) -> (String, u32) {
     }
 
     let mut score = 0u32;
-    if caret_count >= 5 || spliced_quotes >= 3 {
+    if caret_count >= 5 || backtick_count >= 4 || spliced_quotes >= 3 {
         score += 30;
     }
     if env_slice {
@@ -514,14 +500,17 @@ fn evaluate_command_line(
 
     // 3. LOLBin download & proxy execution.
     if (exe_lower == "certutil.exe" || lower.contains("certutil"))
-        && (lower.contains("-urlcache") || lower.contains("/urlcache"))
+        && (lower.contains("-urlcache")
+            || lower.contains("/urlcache")
+            || lower.contains("-decode")
+            || lower.contains("/decode"))
     {
         out.push(
             Finding::new(
                 "BEH.LOLBIN_CERTUTIL",
                 Category::Behavior,
                 65,
-                format!("{prefix}certutil -urlcache remote payload download"),
+                format!("{prefix}certutil -urlcache / -decode payload staging"),
             )
             .with_mitre("T1105"),
         );
@@ -588,21 +577,26 @@ fn evaluate_command_line(
         );
     }
 
-    // 4. PowerShell download cradle.
+    // 4. PowerShell download cradle (includes ClickFix `irm https://... | iex`).
     let has_ps_exec = lower.contains("iex")
         || lower.contains("invoke-expression")
         || lower.contains("start-process");
     let has_ps_dl = lower.contains("downloadstring")
         || lower.contains("downloadfile")
         || lower.contains("net.webclient")
-        || lower.contains("invoke-webrequest");
+        || lower.contains("invoke-webrequest")
+        || lower.contains("invoke-restmethod")
+        || (lower.contains("irm ") && (lower.contains("http://") || lower.contains("https://")));
     if has_ps_exec && has_ps_dl {
-        out.push(Finding::new(
-            "BEH.PS_DOWNLOAD_CRADLE",
-            Category::Behavior,
-            65,
-            format!("{prefix}PowerShell download-and-execute cradle in command line"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.PS_DOWNLOAD_CRADLE",
+                Category::Behavior,
+                65,
+                format!("{prefix}PowerShell download-and-execute cradle in command line"),
+            )
+            .with_mitre("T1059.001"),
+        );
     }
 
     // 5. Security / Defender tampering.
@@ -610,18 +604,24 @@ fn evaluate_command_line(
         || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
         || (lower.contains("amsiutils") && lower.contains("amsiinitfailed"));
     if av_tamper {
-        out.push(Finding::new(
-            "BEH.AV_TAMPER_CMD",
-            Category::Behavior,
-            75,
-            format!("{prefix}Command attempts to disable AV protection or bypass AMSI"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.AV_TAMPER_CMD",
+                Category::Behavior,
+                75,
+                format!("{prefix}Command attempts to disable AV protection or bypass AMSI"),
+            )
+            .with_mitre("T1562.001"),
+        );
     }
 
-    // 6. Stacked PowerShell stealth / bypass flags.
+    // 6. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
     let stealth_flags = [
         "-enc",
         "-encodedcommand",
+        " -ec ",
+        " -en ",
+        " -e ",
         "-w hidden",
         "-windowstyle hidden",
         "-ep bypass",
@@ -670,9 +670,7 @@ pub fn is_protected_process(pid: u32, exe_name: &str) -> bool {
 /// Enumerates all currently running Windows processes with parent names, image paths, and cmdlines.
 #[cfg(windows)]
 pub fn snapshot_processes() -> Result<Vec<ProcessInfo>, String> {
-    use std::ffi::OsString;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -692,14 +690,7 @@ pub fn snapshot_processes() -> Result<Vec<ProcessInfo>, String> {
 
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
     while ok != 0 {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let name = OsString::from_wide(&entry.szExeFile[..end])
-            .to_string_lossy()
-            .into_owned();
+        let name = wide_cstr_to_string(&entry.szExeFile);
         names_by_pid.insert(entry.th32ProcessID, name.clone());
         raw_procs.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
         ok = unsafe { Process32NextW(snap, &mut entry) };
@@ -887,7 +878,7 @@ pub fn terminate_process(_pid: u32, _exe_name: &str) -> Result<(), String> {
 #[cfg(windows)]
 pub fn read_hkcu_run_values(subkey: &str) -> HashMap<String, String> {
     use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -896,10 +887,7 @@ pub fn read_hkcu_run_values(subkey: &str) -> HashMap<String, String> {
     };
 
     let mut out = HashMap::new();
-    let wide_sub: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_sub = to_wide_str(subkey);
 
     let mut hkey: HKEY = null_mut();
     let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
@@ -935,7 +923,7 @@ pub fn read_hkcu_run_values(subkey: &str) -> HashMap<String, String> {
                 .to_string_lossy()
                 .into_owned();
             let u16s: Vec<u16> = data_buf[..data_len as usize]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|&c| c != 0)
                 .collect();
@@ -969,6 +957,10 @@ pub struct BehaviorMonitorHandle {
 
 impl BehaviorMonitorHandle {
     pub fn stop(mut self) -> BehaviorStats {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> BehaviorStats {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         unsafe {
@@ -978,19 +970,16 @@ impl BehaviorMonitorHandle {
                 SetEvent(self.stop_event as HANDLE);
             }
         }
-
         let mut stats = self
             .proc_thread
             .take()
             .and_then(|t| t.join().ok())
             .unwrap_or_default();
-
         for t in self.reg_threads.drain(..) {
             if let Ok(changes) = t.join() {
                 stats.registry_changes += changes;
             }
         }
-
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -999,36 +988,13 @@ impl BehaviorMonitorHandle {
                 self.stop_event = 0;
             }
         }
-
         stats
     }
 }
 
 impl Drop for BehaviorMonitorHandle {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::System::Threading::SetEvent;
-            if self.stop_event != 0 {
-                SetEvent(self.stop_event as HANDLE);
-            }
-        }
-        if let Some(t) = self.proc_thread.take() {
-            let _ = t.join();
-        }
-        for t in self.reg_threads.drain(..) {
-            let _ = t.join();
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-            if self.stop_event != 0 {
-                CloseHandle(self.stop_event as HANDLE);
-                self.stop_event = 0;
-            }
-        }
+        let _ = self.shutdown_inner();
     }
 }
 
@@ -1118,12 +1084,11 @@ where
             if audit_existing {
                 stats.processes_observed += 1;
                 if let Some(mut alert) = evaluate_process(&p) {
-                    if auto_terminate && alert.severity == Severity::Malicious {
-                        if terminate_process(p.pid, &p.exe_name).is_ok() {
+                    if auto_terminate && alert.severity == Severity::Malicious
+                        && terminate_process(p.pid, &p.exe_name).is_ok() {
                             alert.terminated = true;
                             stats.processes_terminated += 1;
                         }
-                    }
                     stats.alerts_emitted += 1;
                     on_alert(alert);
                 }
@@ -1148,8 +1113,7 @@ where
                 if let Some(mut alert) = evaluate_process(&p) {
                     if let Some((root_pid, group_score, steps)) =
                         tree.record(p.pid, p.parent_pid, alert.score)
-                    {
-                        if group_score > alert.score {
+                        && group_score > alert.score {
                             alert.score = group_score;
                             alert.severity = Severity::from_score(group_score);
                             alert.findings.push(
@@ -1164,13 +1128,11 @@ where
                                 .with_mitre("T1059"),
                             );
                         }
-                    }
-                    if auto_terminate && alert.severity == Severity::Malicious {
-                        if terminate_process(p.pid, &p.exe_name).is_ok() {
+                    if auto_terminate && alert.severity == Severity::Malicious
+                        && terminate_process(p.pid, &p.exe_name).is_ok() {
                             alert.terminated = true;
                             stats.processes_terminated += 1;
                         }
-                    }
                     stats.alerts_emitted += 1;
                     on_alert(alert);
                 } else {
@@ -1195,7 +1157,6 @@ fn watch_hkcu_run_key<F>(
 where
     F: Fn(BehaviorAlert) + Send + Sync,
 {
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Registry::{
@@ -1206,10 +1167,7 @@ where
         CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
     };
 
-    let wide_sub: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_sub = to_wide_str(subkey);
     let mut hkey: HKEY = null_mut();
     let st = unsafe {
         RegOpenKeyExW(
@@ -1272,11 +1230,4 @@ where
         RegCloseKey(hkey);
     }
     changes
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

@@ -14,6 +14,7 @@ use std::path::Path;
 
 use crate::behavior::{is_protected_process, snapshot_processes, ProcessInfo};
 use crate::signatures::SignatureDb;
+use crate::util::{findings_to_json, score_findings, wide_cstr_to_string};
 use crate::verdict::{json_escape, Category, Finding, Severity};
 
 /// JIT-heavy browser/runtime hosts skipped during broad system sweeps unless explicitly targeted by PID.
@@ -47,31 +48,15 @@ pub struct MemoryAlert {
 
 impl MemoryAlert {
     pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"pid\":{},\"exe\":\"{}\",\"score\":{},\"severity\":\"{}\",\"regions_scanned\":{},\"findings\":[",
+        format!(
+            "{{\"pid\":{},\"exe\":\"{}\",\"score\":{},\"severity\":\"{}\",\"regions_scanned\":{},\"findings\":{}}}",
             self.pid,
             json_escape(&self.exe_name),
             self.score,
             self.severity.as_str(),
             self.regions_scanned,
-        );
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
-                json_escape(&f.rule_id),
-                f.score,
-                f.mitre
-                    .as_deref()
-                    .map(|m| format!("\"{}\"", json_escape(m)))
-                    .unwrap_or_else(|| "null".to_string()),
-                json_escape(&f.detail),
-            ));
-        }
-        out.push_str("]}");
-        out
+            findings_to_json(&self.findings, false),
+        )
     }
 }
 
@@ -103,7 +88,9 @@ pub fn evaluate_private_exec_region(
     // 1. Embedded MZ + PE header inside unbacked MEM_PRIVATE executable memory (Reflective DLL / Hollowing).
     if buf.len() >= 0x40 && &buf[0..2] == b"MZ" {
         let pe_off = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]) as usize;
-        if pe_off + 4 <= buf.len() && &buf[pe_off..pe_off + 4] == b"PE\0\0" {
+        if pe_off.checked_add(4).is_some_and(|end| end <= buf.len())
+            && &buf[pe_off..pe_off + 4] == b"PE\0\0"
+        {
             out.push(
                 Finding::new(
                     "MEM.UNBACKED_PE_INJECTION",
@@ -147,9 +134,10 @@ pub fn scan_process_memory(
         None => procs,
     };
 
-    if target_pid.is_some() && targets.is_empty() {
-        return Err(format!("Process PID {} not found", target_pid.unwrap()));
-    }
+    if let Some(pid) = target_pid
+        && targets.is_empty() {
+            return Err(format!("Process PID {pid} not found"));
+        }
 
     for p in targets {
         let lower = p.exe_name.to_ascii_lowercase();
@@ -165,10 +153,7 @@ pub fn scan_process_memory(
                 report.processes_scanned += 1;
                 report.regions_inspected += regions;
                 if !findings.is_empty() {
-                    let score: u32 = findings
-                        .iter()
-                        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-                        .min(100);
+                    let score = score_findings(&findings);
                     report.alerts.push(MemoryAlert {
                         pid: p.pid,
                         exe_name: p.exe_name,
@@ -272,8 +257,8 @@ fn scan_single_process(
             };
 
             // Check if any thread's Win32 start address lands directly in this unbacked private region.
-            if !unbacked_thread_flagged {
-                if let Some(&start_addr) = thread_starts
+            if !unbacked_thread_flagged
+                && let Some(&start_addr) = thread_starts
                     .iter()
                     .find(|&&a| a >= region_base && a < region_end)
                 {
@@ -290,7 +275,6 @@ fn scan_single_process(
                         .with_mitre("T1055.003"),
                     );
                 }
-            }
 
             let to_read = mbi.RegionSize.min(MAX_REGION_READ);
             let mut bytes_read = 0usize;
@@ -330,9 +314,8 @@ fn inspect_modules_for_patching_and_hollowing(
     disk_image_path: Option<&Path>,
     out: &mut Vec<Finding>,
 ) {
-    use std::ffi::{c_void, OsString};
+    use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -370,23 +353,8 @@ fn inspect_modules_for_patching_and_hollowing(
     me.dwSize = size_of::<MODULEENTRY32W>() as u32;
     let mut ok = unsafe { Module32FirstW(snap, &mut me) };
     while ok != 0 {
-        let name_end = me
-            .szModule
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(me.szModule.len());
-        let mod_name = OsString::from_wide(&me.szModule[..name_end])
-            .to_string_lossy()
-            .to_ascii_lowercase();
-
-        let path_end = me
-            .szExePath
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(me.szExePath.len());
-        let mod_path = OsString::from_wide(&me.szExePath[..path_end])
-            .to_string_lossy()
-            .to_ascii_lowercase();
+        let mod_name = wide_cstr_to_string(&me.szModule).to_ascii_lowercase();
+        let mod_path = wide_cstr_to_string(&me.szExePath).to_ascii_lowercase();
 
         let base = me.modBaseAddr as usize;
         if main_mod_base.is_none() && mod_name == exe_lower {
@@ -394,47 +362,49 @@ fn inspect_modules_for_patching_and_hollowing(
         }
 
         // Check watched System32 DLLs for non-shared (copy-on-write) .text code pages.
-        if mod_path.contains("\\system32\\") {
-            if let Some(&(_, score)) = WATCHED_OS_DLLS.iter().find(|&&(d, _)| d == mod_name) {
-                if let Some((text_rva, text_vsz)) = read_remote_text_section(proc_handle, base) {
+        if mod_path.contains("\\system32\\")
+            && let Some(&(_, score)) = WATCHED_OS_DLLS.iter().find(|&&(d, _)| d == mod_name)
+                && let Some((text_rva, text_vsz)) = read_remote_text_section(proc_handle, base) {
                     let page_count = ((text_vsz as usize).saturating_add(4095) / 4096).min(512);
-                    if page_count > 0 {
-                        let mut infos: Vec<WorkingSetExInfo> = (0..page_count)
-                            .map(|p| WorkingSetExInfo {
-                                virtual_address: (base + text_rva as usize + p * 4096)
-                                    as *mut c_void,
-                                flags: 0,
-                            })
-                            .collect();
-                        let cb = (infos.len() * size_of::<WorkingSetExInfo>()) as u32;
-                        let q_ok = unsafe {
-                            K32QueryWorkingSetEx(
-                                proc_handle,
-                                infos.as_mut_ptr() as *mut c_void,
-                                cb,
-                            )
-                        };
-                        if q_ok != 0 {
-                            let flags: Vec<usize> = infos.iter().map(|i| i.flags).collect();
-                            let cow_pages = count_unshared_valid_pages(&flags);
-                            if cow_pages > 0 {
-                                out.push(
-                                    Finding::new(
-                                        "MEM.PATCHED_SYSTEM_DLL",
-                                        Category::MemoryHeuristic,
-                                        score,
-                                        format!(
-                                            "OS DLL '{mod_name}' in '{exe_name}' (pid={pid}) has {cow_pages} non-shared (copy-on-write) .text page(s), indicating in-memory patching (AMSI/ETW bypass or unhooking)"
-                                        ),
-                                    )
-                                    .with_mitre("T1562.001"),
-                                );
+                    if page_count > 0
+                        && let Some(text_va) = base.checked_add(text_rva as usize) {
+                            let mut infos: Vec<WorkingSetExInfo> = (0..page_count)
+                                .filter_map(|p| {
+                                    text_va.checked_add(p.checked_mul(4096)?).map(|va| {
+                                        WorkingSetExInfo {
+                                            virtual_address: va as *mut c_void,
+                                            flags: 0,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let cb = (infos.len() * size_of::<WorkingSetExInfo>()) as u32;
+                            let q_ok = unsafe {
+                                K32QueryWorkingSetEx(
+                                    proc_handle,
+                                    infos.as_mut_ptr() as *mut c_void,
+                                    cb,
+                                )
+                            };
+                            if q_ok != 0 {
+                                let flags: Vec<usize> = infos.iter().map(|i| i.flags).collect();
+                                let cow_pages = count_unshared_valid_pages(&flags);
+                                if cow_pages > 0 {
+                                    out.push(
+                                        Finding::new(
+                                            "MEM.PATCHED_SYSTEM_DLL",
+                                            Category::MemoryHeuristic,
+                                            score,
+                                            format!(
+                                                "OS DLL '{mod_name}' in '{exe_name}' (pid={pid}) has {cow_pages} non-shared (copy-on-write) .text page(s), indicating in-memory patching (AMSI/ETW bypass or unhooking)"
+                                            ),
+                                        )
+                                        .with_mitre("T1562.001"),
+                                    );
+                                }
                             }
                         }
-                    }
                 }
-            }
-        }
 
         ok = unsafe { Module32NextW(snap, &mut me) };
     }
@@ -485,8 +455,8 @@ fn inspect_modules_for_patching_and_hollowing(
                 }
                 Ok(mut f) => {
                     let mut hdr = vec![0u8; 4096];
-                    if let Ok(n) = f.read(&mut hdr) {
-                        if let Some((text_rva, raw_ptr, vsz, rsz)) = parse_pe_text_offsets(&hdr[..n])
+                    if let Ok(n) = f.read(&mut hdr)
+                        && let Some((text_rva, raw_ptr, vsz, rsz)) = parse_pe_text_offsets(&hdr[..n])
                         {
                             let cmp_len = (vsz.min(rsz) as usize).min(4096);
                             if cmp_len >= 256 {
@@ -494,12 +464,15 @@ fn inspect_modules_for_patching_and_hollowing(
                                 let mut disk_code = vec![0u8; cmp_len];
                                 let mut mem_code = vec![0u8; cmp_len];
                                 let mut read_mem = 0usize;
+                                let Some(remote_text) = base.checked_add(text_rva as usize) else {
+                                    return;
+                                };
                                 if f.seek(SeekFrom::Start(raw_ptr as u64)).is_ok()
                                     && f.read_exact(&mut disk_code).is_ok()
                                     && unsafe {
                                         ReadProcessMemory(
                                             proc_handle,
-                                            (base + text_rva as usize) as *const c_void,
+                                            remote_text as *const c_void,
                                             mem_code.as_mut_ptr() as *mut c_void,
                                             cmp_len,
                                             &mut read_mem,
@@ -532,7 +505,6 @@ fn inspect_modules_for_patching_and_hollowing(
                                 }
                             }
                         }
-                    }
                 }
                 Err(_) => {}
             }
@@ -571,15 +543,16 @@ fn parse_pe_text_offsets(hdr: &[u8]) -> Option<(u32, u32, u32, u32)> {
         return None;
     }
     let pe_off = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
-    if pe_off + 24 > hdr.len() || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+    let opt_off = pe_off.checked_add(24)?;
+    if opt_off > hdr.len() || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
         return None;
     }
     let num_sec = u16::from_le_bytes(hdr[pe_off + 6..pe_off + 8].try_into().ok()?) as usize;
     let opt_sz = u16::from_le_bytes(hdr[pe_off + 20..pe_off + 22].try_into().ok()?) as usize;
-    let sec_off = pe_off + 24 + opt_sz;
+    let sec_off = opt_off.checked_add(opt_sz)?;
     for i in 0..num_sec.min(64) {
-        let s = sec_off + i * 40;
-        if s + 40 > hdr.len() {
+        let s = sec_off.checked_add(i.checked_mul(40)?)?;
+        if s.checked_add(40).is_none_or(|end| end > hdr.len()) {
             break;
         }
         let name = &hdr[s..s + 8];

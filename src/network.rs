@@ -8,6 +8,7 @@ use std::net::Ipv4Addr;
 use crate::behavior::{snapshot_processes, ProcessInfo};
 use crate::pe::shannon_entropy;
 use crate::rules::{ExternalDomainRule, ExternalIpRule};
+use crate::util::{findings_to_json, score_findings};
 use crate::verdict::{json_escape, Category, Finding, Severity};
 
 /// RFC 5737 TEST-NET-2 synthetic C2 test IP (non-routable documentation address for safe tests).
@@ -49,8 +50,8 @@ pub struct NetworkAlert {
 
 impl NetworkAlert {
     pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"pid\":{},\"exe\":\"{}\",\"local\":\"{}:{}\",\"remote\":\"{}:{}\",\"state\":\"{}\",\"score\":{},\"severity\":\"{}\",\"findings\":[",
+        format!(
+            "{{\"pid\":{},\"exe\":\"{}\",\"local\":\"{}:{}\",\"remote\":\"{}:{}\",\"state\":\"{}\",\"score\":{},\"severity\":\"{}\",\"findings\":{}}}",
             self.connection.pid,
             json_escape(&self.connection.exe_name),
             self.connection.local_ip,
@@ -60,20 +61,8 @@ impl NetworkAlert {
             self.connection.state,
             self.score,
             self.severity.as_str(),
-        );
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"score\":{},\"detail\":\"{}\"}}",
-                json_escape(&f.rule_id),
-                f.score,
-                json_escape(&f.detail),
-            ));
-        }
-        out.push_str("]}");
-        out
+            findings_to_json(&self.findings, false),
+        )
     }
 }
 
@@ -133,8 +122,8 @@ pub fn evaluate_connection(
     }
 
     // 3. Process running from a high-risk user-writable drop path making external connections.
-    if external {
-        if let Some(ref img) = conn.image_path {
+    if external
+        && let Some(ref img) = conn.image_path {
             let lower_img = img.to_ascii_lowercase();
             let in_drop_zone = ["\\temp\\", "\\tmp\\", "\\downloads\\", "\\users\\public\\"]
                 .iter()
@@ -151,7 +140,6 @@ pub fn evaluate_connection(
                 ));
             }
         }
-    }
 
     // 4. Classic C2 / reverse-shell port to an external host.
     if external && SUSPICIOUS_C2_PORTS.contains(&conn.remote_port) {
@@ -169,10 +157,7 @@ pub fn evaluate_connection(
     if findings.is_empty() {
         return None;
     }
-    let score: u32 = findings
-        .iter()
-        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-        .min(100);
+    let score = score_findings(&findings);
 
     Some(NetworkAlert {
         connection: conn.clone(),
@@ -238,8 +223,9 @@ pub fn snapshot_tcp_connections() -> Result<Vec<TcpConnection>, String> {
         return Ok(Vec::new());
     }
 
-    let num_entries = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows = (buf.len() - 4) / row_size;
+    let num_entries = (u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize).min(max_rows);
     let mut out = Vec::with_capacity(num_entries);
 
     for i in 0..num_entries {
@@ -305,29 +291,13 @@ pub struct DomainAlert {
 
 impl DomainAlert {
     pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"domain\":\"{}\",\"score\":{},\"severity\":\"{}\",\"findings\":[",
+        format!(
+            "{{\"domain\":\"{}\",\"score\":{},\"severity\":\"{}\",\"findings\":{}}}",
             json_escape(&self.domain),
             self.score,
             self.severity.as_str(),
-        );
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
-                json_escape(&f.rule_id),
-                f.score,
-                f.mitre
-                    .as_deref()
-                    .map(|m| format!("\"{}\"", json_escape(m)))
-                    .unwrap_or_else(|| "null".to_string()),
-                json_escape(&f.detail),
-            ));
-        }
-        out.push_str("]}");
-        out
+            findings_to_json(&self.findings, false),
+        )
     }
 }
 
@@ -393,10 +363,7 @@ pub fn evaluate_domain(
     if findings.is_empty() {
         return None;
     }
-    let score: u32 = findings
-        .iter()
-        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-        .min(100);
+    let score = score_findings(&findings);
     Some(DomainAlert {
         domain: clean,
         score,
@@ -441,17 +408,17 @@ pub fn snapshot_dns_cache() -> Vec<DnsCacheEntry> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryA(name: *const u8) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+        fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
-    let hmod = unsafe { LoadLibraryA(b"dnsapi.dll\0".as_ptr()) };
+    let hmod = unsafe { LoadLibraryA(c"dnsapi.dll".as_ptr()) };
     if hmod.is_null() {
         return Vec::new();
     }
-    let p_get = unsafe { GetProcAddress(hmod, b"DnsGetCacheDataTable\0".as_ptr()) };
-    let p_free = unsafe { GetProcAddress(hmod, b"DnsFree\0".as_ptr()) };
+    let p_get = unsafe { GetProcAddress(hmod, c"DnsGetCacheDataTable".as_ptr()) };
+    let p_free = unsafe { GetProcAddress(hmod, c"DnsFree".as_ptr()) };
     if p_get.is_null() || p_free.is_null() {
         unsafe { FreeLibrary(hmod) };
         return Vec::new();
@@ -469,10 +436,10 @@ pub fn snapshot_dns_cache() -> Vec<DnsCacheEntry> {
     let mut out = Vec::new();
     let mut cur = head;
     let mut guard = 0usize;
-    while !cur.is_null() && guard < 4096 {
+    while !cur.is_null() && guard < 16384 {
         guard += 1;
         let node = unsafe { &*cur };
-        if !node.name.is_null() {
+        if out.len() < 4096 && !node.name.is_null() {
             let mut len = 0usize;
             while len < 256 && unsafe { *node.name.add(len) } != 0 {
                 len += 1;
@@ -488,7 +455,7 @@ pub fn snapshot_dns_cache() -> Vec<DnsCacheEntry> {
         }
         let next = node.next;
         unsafe {
-            // Free individual DNS_CACHE_ENTRY allocations via DnsFree(DnsFreeFlat = 0).
+            // Free every DNS_CACHE_ENTRY allocation via DnsFree(DnsFreeFlat = 0) so large caches never leak.
             if !node.name.is_null() {
                 dns_free(node.name as *mut c_void, 0);
             }

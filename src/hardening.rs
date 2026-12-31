@@ -1,11 +1,14 @@
 //! Step 8: Hardening — Windows DPAPI secret sealing, strict NTFS directory ACLs
 //! (Owner/CurrentUser + SYSTEM + Administrators only), and self-binary integrity verification.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 
 use crate::signatures::{hex_encode, sha256_bytes};
+use crate::util::{
+    ct_eq, ensure_safe_local_mutation_path, to_wide_path, to_wide_str, write_atomic_safe,
+    zeroize_bytes,
+};
 
 const DPAPI_MAGIC: &[u8; 4] = b"RDP1";
 
@@ -94,7 +97,10 @@ pub fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let plain = unsafe {
-        std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let copy = slice.to_vec();
+        zeroize_bytes(slice);
+        copy
     };
     unsafe { LocalFree(out_blob.pbData as *mut _) };
     Ok(plain)
@@ -117,7 +123,6 @@ pub fn is_dpapi_sealed(data: &[u8]) -> bool {
 #[cfg(windows)]
 pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, TRUE};
     use windows_sys::Win32::Security::Authorization::{
@@ -130,10 +135,12 @@ pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
     };
     use windows_sys::Win32::Foundation::LocalFree;
 
+    ensure_safe_local_mutation_path(dir)?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    ensure_safe_local_mutation_path(dir)?;
     let user_sid = current_user_sid_string()?;
     let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
-    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_sddl = to_wide_str(&sddl);
 
     let mut sd: *mut c_void = null_mut();
     let ok = unsafe {
@@ -159,11 +166,7 @@ pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
         return Err("Failed to extract DACL from SDDL descriptor".to_string());
     }
 
-    let mut wide_path: Vec<u16> = dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide_path = to_wide_path(dir);
     let status = unsafe {
         SetNamedSecurityInfoW(
             wide_path.as_mut_ptr(),
@@ -269,7 +272,7 @@ pub fn verify_or_seal_binary_integrity(
         let sealed = fs::read(manifest_path).map_err(|e| e.to_string())?;
         let plain = dpapi_unprotect(&sealed)?;
         let expected_hex = String::from_utf8_lossy(&plain).trim().to_string();
-        if expected_hex == actual_hex {
+        if ct_eq(expected_hex.as_bytes(), actual_hex.as_bytes()) {
             return Ok(IntegrityStatus::Verified { sha256: actual_hex });
         }
         return Ok(IntegrityStatus::Tampered {
@@ -278,16 +281,7 @@ pub fn verify_or_seal_binary_integrity(
         });
     }
 
-    if let Some(parent) = manifest_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let sealed = dpapi_protect(actual_hex.as_bytes())?;
-    let tmp = manifest_path.with_extension("manifest.tmp");
-    {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&sealed).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, manifest_path).map_err(|e| e.to_string())?;
+    write_atomic_safe(manifest_path, &sealed, "manifest", false)?;
     Ok(IntegrityStatus::Initialized { sha256: actual_hex })
 }

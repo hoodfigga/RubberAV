@@ -4,6 +4,9 @@
 use std::fs::File;
 use std::path::Path;
 
+#[cfg(windows)]
+use crate::util::{to_wide_path, wide_cstr_to_string};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub volume_serial: u32,
@@ -123,61 +126,55 @@ pub fn verify_authenticode(
 }
 
 #[cfg(windows)]
-fn verify_embedded_signature(path: &Path) -> TrustStatus {
+fn run_wintrust_verify(
+    union_choice: u32,
+    union_val: windows_sys::Win32::Security::WinTrust::WINTRUST_DATA_0,
+) -> TrustStatus {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::ptr::null_mut;
     use windows_sys::Win32::Security::WinTrust::{
-        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE,
-        WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    };
-
-    let wide = to_wide_null(path);
-    let mut file_info = WINTRUST_FILE_INFO {
-        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: wide.as_ptr(),
-        hFile: null_mut(),
-        pgKnownSubject: null_mut(),
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA,
+        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
     let mut data: WINTRUST_DATA = unsafe { zeroed() };
     data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
     data.dwUIChoice = WTD_UI_NONE;
     data.fdwRevocationChecks = WTD_REVOKE_NONE;
-    data.dwUnionChoice = WTD_CHOICE_FILE;
-    data.Anonymous = WINTRUST_DATA_0 {
-        pFile: &mut file_info,
-    };
+    data.dwUnionChoice = union_choice;
+    data.Anonymous = union_val;
     data.dwStateAction = WTD_STATEACTION_VERIFY;
     data.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
 
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let status = unsafe {
-        WinVerifyTrust(
-            (-1isize) as *mut c_void, // INVALID_HANDLE_VALUE: no GUI parent
-            &mut action,
-            (&mut data as *mut WINTRUST_DATA) as *mut c_void,
-        )
-    };
-
-    // Always close WinVerifyTrust state handle to prevent memory/handle leaks.
+    let hwnd = (-1isize) as *mut c_void;
+    let status = unsafe { WinVerifyTrust(hwnd, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
-    unsafe {
-        WinVerifyTrust(
-            (-1isize) as *mut c_void,
-            &mut action,
-            (&mut data as *mut WINTRUST_DATA) as *mut c_void,
-        );
-    }
-
+    unsafe { WinVerifyTrust(hwnd, &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
     classify_wintrust_status(status as u32)
 }
 
 #[cfg(windows)]
+fn verify_embedded_signature(path: &Path) -> TrustStatus {
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+    };
+
+    let wide = to_wide_path(path);
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        hFile: null_mut(),
+        pgKnownSubject: null_mut(),
+    };
+    run_wintrust_verify(WTD_CHOICE_FILE, WINTRUST_DATA_0 { pFile: &mut file_info })
+}
+
+#[cfg(windows)]
 fn verify_catalog_signature(path: &Path, file: &File) -> TrustStatus {
-    use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::AsRawHandle;
     use std::ptr::{null, null_mut};
@@ -188,73 +185,31 @@ fn verify_catalog_signature(path: &Path, file: &File) -> TrustStatus {
         CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
     };
     use windows_sys::Win32::Security::WinTrust::{
-        WinVerifyTrust, DRIVER_ACTION_VERIFY, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-        WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0, WTD_CACHE_ONLY_URL_RETRIEVAL,
-        WTD_CHOICE_CATALOG, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        DRIVER_ACTION_VERIFY, WINTRUST_CATALOG_INFO, WINTRUST_DATA_0, WTD_CHOICE_CATALOG,
     };
 
-    // Check SHA256 catalog index first, then fallback to default (SHA1) for legacy OS catalogs.
-    let sha256_alg: [u16; 7] = [
-        b'S' as u16,
-        b'H' as u16,
-        b'A' as u16,
-        b'2' as u16,
-        b'5' as u16,
-        b'6' as u16,
-        0,
-    ];
-    let alg_candidates: [*const u16; 2] = [sha256_alg.as_ptr(), null()];
+    let sha256_alg: [u16; 7] = [b'S' as u16, b'H' as u16, b'A' as u16, b'2' as u16, b'5' as u16, b'6' as u16, 0];
+    let h_file = file.as_raw_handle() as HANDLE;
 
-    for &alg in &alg_candidates {
+    for alg in [sha256_alg.as_ptr(), null()] {
         let mut h_admin: isize = 0;
-        let ok = unsafe {
-            CryptCATAdminAcquireContext2(
-                &mut h_admin,
-                &DRIVER_ACTION_VERIFY,
-                alg,
-                null(),
-                0,
-            )
-        };
-        if ok == 0 || h_admin == 0 {
+        if unsafe { CryptCATAdminAcquireContext2(&mut h_admin, &DRIVER_ACTION_VERIFY, alg, null(), 0) } == 0
+            || h_admin == 0
+        {
             continue;
         }
-
-        let mut hash_len: u32 = 0;
-        let h_file = file.as_raw_handle() as HANDLE;
-        unsafe {
-            CryptCATAdminCalcHashFromFileHandle2(h_admin, h_file, &mut hash_len, null_mut(), 0);
-        }
+        let mut hash_len = 0u32;
+        unsafe { CryptCATAdminCalcHashFromFileHandle2(h_admin, h_file, &mut hash_len, null_mut(), 0) };
         if hash_len == 0 || hash_len > 128 {
             unsafe { CryptCATAdminReleaseContext(h_admin, 0) };
             continue;
         }
-
         let mut hash = vec![0u8; hash_len as usize];
-        let ok_hash = unsafe {
-            CryptCATAdminCalcHashFromFileHandle2(
-                h_admin,
-                h_file,
-                &mut hash_len,
-                hash.as_mut_ptr(),
-                0,
-            )
-        };
-        if ok_hash == 0 {
+        if unsafe { CryptCATAdminCalcHashFromFileHandle2(h_admin, h_file, &mut hash_len, hash.as_mut_ptr(), 0) } == 0 {
             unsafe { CryptCATAdminReleaseContext(h_admin, 0) };
             continue;
         }
-
-        let h_cat_info = unsafe {
-            CryptCATAdminEnumCatalogFromHash(
-                h_admin,
-                hash.as_mut_ptr(),
-                hash_len,
-                0,
-                null_mut(),
-            )
-        };
+        let h_cat_info = unsafe { CryptCATAdminEnumCatalogFromHash(h_admin, hash.as_mut_ptr(), hash_len, 0, null_mut()) };
         if h_cat_info == 0 {
             unsafe { CryptCATAdminReleaseContext(h_admin, 0) };
             continue;
@@ -262,10 +217,9 @@ fn verify_catalog_signature(path: &Path, file: &File) -> TrustStatus {
 
         let mut cat_info: CATALOG_INFO = unsafe { zeroed() };
         cat_info.cbStruct = size_of::<CATALOG_INFO>() as u32;
-        let ok_info = unsafe { CryptCATCatalogInfoFromContext(h_cat_info, &mut cat_info, 0) };
-        let result = if ok_info != 0 {
+        let result = if unsafe { CryptCATCatalogInfoFromContext(h_cat_info, &mut cat_info, 0) } != 0 {
             let member_tag = to_wide_hex_upper(&hash[..hash_len as usize]);
-            let member_path = to_wide_null(path);
+            let member_path = to_wide_path(path);
             let mut wtc: WINTRUST_CATALOG_INFO = unsafe { zeroed() };
             wtc.cbStruct = size_of::<WINTRUST_CATALOG_INFO>() as u32;
             wtc.pcwszCatalogFilePath = cat_info.wszCatalogFile.as_ptr();
@@ -274,35 +228,7 @@ fn verify_catalog_signature(path: &Path, file: &File) -> TrustStatus {
             wtc.hMemberFile = h_file;
             wtc.pbCalculatedFileHash = hash.as_mut_ptr();
             wtc.cbCalculatedFileHash = hash_len;
-
-            let mut data: WINTRUST_DATA = unsafe { zeroed() };
-            data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
-            data.dwUIChoice = WTD_UI_NONE;
-            data.fdwRevocationChecks = WTD_REVOKE_NONE;
-            data.dwUnionChoice = WTD_CHOICE_CATALOG;
-            data.Anonymous = WINTRUST_DATA_0 {
-                pCatalog: &mut wtc,
-            };
-            data.dwStateAction = WTD_STATEACTION_VERIFY;
-            data.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-            let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-            let st = unsafe {
-                WinVerifyTrust(
-                    (-1isize) as *mut c_void,
-                    &mut action,
-                    (&mut data as *mut WINTRUST_DATA) as *mut c_void,
-                )
-            };
-            data.dwStateAction = WTD_STATEACTION_CLOSE;
-            unsafe {
-                WinVerifyTrust(
-                    (-1isize) as *mut c_void,
-                    &mut action,
-                    (&mut data as *mut WINTRUST_DATA) as *mut c_void,
-                );
-            }
-            classify_wintrust_status(st as u32)
+            run_wintrust_verify(WTD_CHOICE_CATALOG, WINTRUST_DATA_0 { pCatalog: &mut wtc })
         } else {
             TrustStatus::Unsigned
         };
@@ -311,12 +237,10 @@ fn verify_catalog_signature(path: &Path, file: &File) -> TrustStatus {
             CryptCATAdminReleaseCatalogContext(h_admin, h_cat_info, 0);
             CryptCATAdminReleaseContext(h_admin, 0);
         }
-
         if result != TrustStatus::Unsigned {
             return result;
         }
     }
-
     TrustStatus::Unsigned
 }
 
@@ -393,16 +317,15 @@ pub fn parse_zone_identifier(text: &str) -> Option<MotwInfo> {
 /// Enumerates non-default NTFS Alternate Data Streams (excluding `::$DATA` and `:Zone.Identifier:$DATA`).
 #[cfg(windows)]
 pub fn enumerate_alternate_streams(path: &Path) -> Vec<String> {
-    use std::ffi::{c_void, OsString};
+    use std::ffi::c_void;
     use std::mem::zeroed;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
         WIN32_FIND_STREAM_DATA,
     };
 
-    let wide = to_wide_null(path);
+    let wide = to_wide_path(path);
     let mut data: WIN32_FIND_STREAM_DATA = unsafe { zeroed() };
     let handle = unsafe {
         FindFirstStreamW(
@@ -418,32 +341,19 @@ pub fn enumerate_alternate_streams(path: &Path) -> Vec<String> {
 
     let mut streams = Vec::new();
     loop {
-        let end = data
-            .cStreamName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(data.cStreamName.len());
-        let name = OsString::from_wide(&data.cStreamName[..end])
-            .to_string_lossy()
-            .into_owned();
+        let name = wide_cstr_to_string(&data.cStreamName);
         let lower = name.to_ascii_lowercase();
-        if lower != "::$data"
-            && lower != ":zone.identifier:$data"
-            && lower != ":smartscreen:$data"
-            && !name.is_empty()
-        {
+        if !matches!(
+            lower.as_str(),
+            "" | "::$data" | ":zone.identifier:$data" | ":smartscreen:$data"
+        ) {
             streams.push(name);
             if streams.len() >= 16 {
                 break;
             }
         }
-        let ok = unsafe {
-            FindNextStreamW(
-                handle,
-                (&mut data as *mut WIN32_FIND_STREAM_DATA) as *mut c_void,
-            )
-        };
-        if ok == 0 {
+        if unsafe { FindNextStreamW(handle, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) } == 0
+        {
             break;
         }
     }
@@ -468,7 +378,7 @@ pub fn extract_embedded_cert_sha256s(path: &Path) -> Vec<[u8; 32]> {
         CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA256_HASH_PROP_ID,
     };
 
-    let wide = to_wide_null(path);
+    let wide = to_wide_path(path);
     let mut h_store = null_mut();
     let mut h_msg = null_mut();
     let ok = unsafe {
@@ -520,12 +430,6 @@ pub fn extract_embedded_cert_sha256s(path: &Path) -> Vec<[u8; 32]> {
 #[cfg(not(windows))]
 pub fn extract_embedded_cert_sha256s(_path: &Path) -> Vec<[u8; 32]> {
     Vec::new()
-}
-
-#[cfg(windows)]
-fn to_wide_null(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(windows)]

@@ -2,10 +2,9 @@
 //! Quarantined threats are stored inert/encrypted at rest (`*.rqv`), verified by AEAD + SHA-256
 //! on restore, and support crash-safe rollback and automatic 30-day expiry cleanup.
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -14,6 +13,10 @@ use redb::{Database, ReadableTable, TableDefinition};
 use crate::exclusions::{normalize_path_str, ExclusionStore};
 use crate::hardening::{dpapi_protect, dpapi_unprotect, is_dpapi_sealed};
 use crate::signatures::{hex_encode, sha256_bytes};
+use crate::util::{
+    ensure_safe_local_mutation_path, now_epoch_secs, path_matches_prefix, unique_temp_sibling,
+    write_atomic_safe, zeroize_bytes,
+};
 use crate::verdict::Verdict;
 
 const RQV_MAGIC: &[u8; 4] = b"RQV1";
@@ -45,10 +48,30 @@ impl QuarantineRecord {
     }
 }
 
+/// Validates that a quarantine ID contains only strict hex/underscore characters (`[0-9a-fA-F_]`).
+/// Prevents `../` path traversal on vault blob lookups and deletions.
+pub fn validate_quarantine_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_')
+    {
+        return Err(format!("Invalid quarantine ID '{id}'"));
+    }
+    Ok(())
+}
+
 pub struct QuarantineVault {
     dir: PathBuf,
     key: [u8; KEY_LEN],
     db: Database,
+}
+
+impl Drop for QuarantineVault {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
 }
 
 impl QuarantineVault {
@@ -78,6 +101,7 @@ impl QuarantineVault {
         source: &Path,
         verdict: &Verdict,
     ) -> Result<QuarantineRecord, String> {
+        ensure_safe_local_mutation_path(source)?;
         let sym_meta = fs::symlink_metadata(source)
             .map_err(|e| format!("Cannot inspect '{}': {e}", source.display()))?;
         if sym_meta.file_type().is_symlink() {
@@ -97,10 +121,10 @@ impl QuarantineVault {
             ));
         }
 
-        // Prevent self-quarantining files already inside the vault.
+        // Prevent self-quarantining files already inside the vault (exact path-boundary check).
         let src_norm = normalize_path_str(&source.to_string_lossy());
         let vault_norm = normalize_path_str(&self.dir.to_string_lossy());
-        if src_norm.starts_with(&vault_norm) {
+        if path_matches_prefix(&src_norm, &vault_norm) {
             return Err("Refusing to quarantine a file inside the vault directory".to_string());
         }
 
@@ -120,9 +144,12 @@ impl QuarantineVault {
         let id = format!("{now:08x}_{}", hex_encode(&rand_suffix[..6]));
 
         let final_blob = self.blob_path(&id);
-        let tmp_blob = self.dir.join(format!("{id}.rqv.tmp"));
+        let tmp_blob = unique_temp_sibling(&final_blob, "rqv");
         {
-            let mut f = File::create(&tmp_blob)
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_blob)
                 .map_err(|e| format!("Failed to create vault blob: {e}"))?;
             f.write_all(RQV_MAGIC).map_err(|e| e.to_string())?;
             f.write_all(nonce.as_slice()).map_err(|e| e.to_string())?;
@@ -130,7 +157,10 @@ impl QuarantineVault {
             f.sync_all().map_err(|e| e.to_string())?;
         }
         fs::rename(&tmp_blob, &final_blob)
-            .map_err(|e| format!("Failed to commit vault blob: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_blob);
+                format!("Failed to commit vault blob: {e}")
+            })?;
 
         let reason = summarize_verdict(verdict);
         let abs_orig = if source.is_absolute() {
@@ -179,6 +209,7 @@ impl QuarantineVault {
         exclusions: Option<&ExclusionStore>,
         add_exclusion: bool,
     ) -> Result<(PathBuf, QuarantineRecord), String> {
+        validate_quarantine_id(id)?;
         let record = self
             .get_record(id)?
             .ok_or_else(|| format!("Quarantine ID '{id}' not found"))?;
@@ -191,40 +222,21 @@ impl QuarantineVault {
         let dest = dest_override
             .map(Path::to_path_buf)
             .unwrap_or_else(|| record.original_path.clone());
+        ensure_safe_local_mutation_path(&dest)?;
         if dest.exists() && !overwrite {
             return Err(format!(
                 "Destination '{}' already exists (use --to <path> to restore elsewhere)",
                 dest.display()
             ));
         }
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create destination dir: {e}"))?;
-            }
-        }
 
-        let tmp_dest = dest.with_extension("rubber_restore.tmp");
-        {
-            let mut f = File::create(&tmp_dest)
-                .map_err(|e| format!("Failed to write restored file: {e}"))?;
-            f.write_all(&plaintext).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        if dest.exists() && overwrite {
-            fs::remove_file(&dest).map_err(|e| format!("Failed to replace existing file: {e}"))?;
-        }
-        fs::rename(&tmp_dest, &dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp_dest);
-            format!("Failed to finalize restored file: {e}")
-        })?;
+        write_atomic_safe(&dest, &plaintext, "restore", overwrite)?;
 
-        if add_exclusion {
-            if let Some(store) = exclusions {
+        if add_exclusion
+            && let Some(store) = exclusions {
                 let note = format!("restored from quarantine {id}");
                 store.add_hash(record.sha256, &note)?;
             }
-        }
 
         self.remove_record(id)?;
         let _ = fs::remove_file(&blob_path);
@@ -232,6 +244,7 @@ impl QuarantineVault {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, String> {
+        validate_quarantine_id(id)?;
         let existed = self.remove_record(id)?;
         let blob_path = self.blob_path(id);
         if blob_path.exists() {
@@ -250,7 +263,7 @@ impl QuarantineVault {
                 records.push(rec);
             }
         }
-        records.sort_by(|a, b| b.quarantined_at.cmp(&a.quarantined_at));
+        records.sort_by_key(|r| std::cmp::Reverse(r.quarantined_at));
         Ok(records)
     }
 
@@ -311,8 +324,7 @@ impl QuarantineVault {
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         let existed = {
             let mut tbl = tx.open_table(ITEMS_TABLE).map_err(|e| e.to_string())?;
-            let was = tbl.remove(id).map_err(|e| e.to_string())?.is_some();
-            was
+            tbl.remove(id).map_err(|e| e.to_string())?.is_some()
         };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(existed)
@@ -322,22 +334,24 @@ impl QuarantineVault {
 fn load_or_create_master_key(key_path: &Path) -> Result<[u8; KEY_LEN], String> {
     if key_path.exists() {
         let raw = fs::read(key_path).map_err(|e| format!("Failed to read vault.key: {e}"))?;
-        let plain = if is_dpapi_sealed(&raw) {
+        let mut plain = if is_dpapi_sealed(&raw) {
             dpapi_unprotect(&raw)?
         } else if raw.len() == KEY_LEN {
             // Migrate legacy unsealed key cleanly to DPAPI on first open.
             if let Ok(sealed) = dpapi_protect(&raw) {
-                let _ = write_atomic(key_path, &sealed);
+                let _ = write_atomic_safe(key_path, &sealed, "vkey", true);
             }
             raw
         } else {
             return Err("Corrupted vault.key length".to_string());
         };
         if plain.len() != KEY_LEN {
+            zeroize_bytes(&mut plain);
             return Err("Corrupted decrypted vault.key length".to_string());
         }
         let mut key = [0u8; KEY_LEN];
         key.copy_from_slice(&plain);
+        zeroize_bytes(&mut plain);
         return Ok(key);
     }
 
@@ -346,21 +360,11 @@ fn load_or_create_master_key(key_path: &Path) -> Result<[u8; KEY_LEN], String> {
     key.copy_from_slice(generated.as_slice());
 
     let sealed = dpapi_protect(&key)?;
-    write_atomic(key_path, &sealed).map_err(|e| format!("Failed to save vault.key: {e}"))?;
+    if let Err(e) = write_atomic_safe(key_path, &sealed, "vkey", true) {
+        zeroize_bytes(&mut key);
+        return Err(format!("Failed to save vault.key: {e}"));
+    }
     Ok(key)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn summarize_verdict(verdict: &Verdict) -> String {
@@ -426,11 +430,4 @@ fn decode_record(id: &str, data: &[u8]) -> Option<QuarantineRecord> {
         score,
         reason,
     })
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

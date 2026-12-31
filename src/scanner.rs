@@ -150,8 +150,8 @@ impl ScanEngine {
 
         // Fast path: check NTFS (volume_serial, file_index, mtime, size, effective_rules_version).
         let rules_ver = self.signatures.effective_rules_version();
-        if let (Some(reader), Some(id)) = (cache_reader, identity) {
-            if let Some((cached, cached_sha)) =
+        if let (Some(reader), Some(id)) = (cache_reader, identity)
+            && let Some((cached, cached_sha)) =
                 reader.lookup_verdict(path, id, rules_ver, started.elapsed().as_micros() as u64)
             {
                 if cfg.exclusions.is_hash_excluded(&cached_sha) {
@@ -165,7 +165,6 @@ impl ScanEngine {
                 }
                 return Ok(cached);
             }
-        }
 
         let file_size = identity
             .map(|id| id.file_size)
@@ -339,11 +338,10 @@ impl ScanEngine {
 
         if is_pe {
             if let Some(summary) = analyze_pe(path, data, out) {
-                if let Some(ref ih) = summary.imphash {
-                    if let Some(f) = self.signatures.check_imphash(ih) {
+                if let Some(ref ih) = summary.imphash
+                    && let Some(f) = self.signatures.check_imphash(ih) {
                         out.push(f);
                     }
-                }
                 return (FileKind::Pe, summary.has_signature_table);
             }
             return (FileKind::Pe, false);
@@ -494,15 +492,15 @@ impl ScanEngine {
                         }
                     }
 
-                    verdicts.lock().unwrap().extend(local_verdicts);
+                    verdicts.lock().unwrap_or_else(|e| e.into_inner()).extend(local_verdicts);
                     if !local_errors.is_empty() {
-                        scan_errors.lock().unwrap().extend(local_errors);
+                        scan_errors.lock().unwrap_or_else(|e| e.into_inner()).extend(local_errors);
                     }
                     if !local_new_v.is_empty() {
-                        pending_verdicts.lock().unwrap().extend(local_new_v);
+                        pending_verdicts.lock().unwrap_or_else(|e| e.into_inner()).extend(local_new_v);
                     }
                     if !local_new_c.is_empty() {
-                        pending_certs.lock().unwrap().extend(local_new_c);
+                        pending_certs.lock().unwrap_or_else(|e| e.into_inner()).extend(local_new_c);
                     }
                 });
             }
@@ -510,14 +508,14 @@ impl ScanEngine {
 
         // Commit all cache updates in a single ACID transaction after all readers drop.
         if let Some(c) = cache {
-            let new_v = pending_verdicts.into_inner().unwrap();
-            let new_c = pending_certs.into_inner().unwrap();
+            let new_v = pending_verdicts.into_inner().unwrap_or_else(|e| e.into_inner());
+            let new_c = pending_certs.into_inner().unwrap_or_else(|e| e.into_inner());
             let _ = c.commit_batch(&new_v, &new_c);
         }
 
-        let mut out_verdicts = verdicts.into_inner().unwrap();
+        let mut out_verdicts = verdicts.into_inner().unwrap_or_else(|e| e.into_inner());
         out_verdicts.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-        (out_verdicts, scan_errors.into_inner().unwrap())
+        (out_verdicts, scan_errors.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -556,17 +554,22 @@ fn pe_header_has_security_dir(head: &[u8]) -> bool {
         return false;
     }
     let pe_off = u32::from_le_bytes(head[0x3C..0x40].try_into().unwrap()) as usize;
-    let opt_off = pe_off + 24;
-    if opt_off + 2 > head.len() {
+    let Some(opt_off) = pe_off.checked_add(24) else {
+        return false;
+    };
+    if opt_off.checked_add(2).is_none_or(|end| end > head.len()) {
         return false;
     }
     let magic = u16::from_le_bytes([head[opt_off], head[opt_off + 1]]);
-    let dd_off = opt_off + match magic {
-        0x20B => 112,
-        0x10B => 96,
+    let dd_delta = match magic {
+        0x20B => 112usize,
+        0x10B => 96usize,
         _ => return false,
     };
-    if dd_off + 40 > head.len() {
+    let Some(dd_off) = opt_off.checked_add(dd_delta) else {
+        return false;
+    };
+    if dd_off.checked_add(40).is_none_or(|end| end > head.len()) {
         return false;
     }
     let sec_sz = u32::from_le_bytes(head[dd_off + 36..dd_off + 40].try_into().unwrap());

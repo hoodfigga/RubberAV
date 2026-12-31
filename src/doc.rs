@@ -4,11 +4,9 @@
 //! - PDF structural active-action & embedded-payload heuristics
 //! - HTML/HTA/SVG smuggling droppers
 
-use std::io::{Cursor, Read};
 use std::path::Path;
 
-use zip::ZipArchive;
-
+use crate::archive::{decompress_zip_entry, parse_zip_directory};
 use crate::verdict::{Category, FileKind, Finding};
 
 const LNK_CLSID: [u8; 16] = [
@@ -20,7 +18,7 @@ const HTML_EXTS: &[&str] = &["html", "htm", "hta", "svg", "xhtml"];
 
 /// Returns `true` if `data` starts with the binary MS-SHLLINK `.lnk` header.
 pub fn looks_like_lnk(data: &[u8]) -> bool {
-    data.len() >= 76 && &data[0..4] == &[0x4C, 0x00, 0x00, 0x00] && data[4..20] == LNK_CLSID
+    data.len() >= 76 && data[0..4] == [0x4C, 0x00, 0x00, 0x00] && data[4..20] == LNK_CLSID
 }
 
 pub fn looks_like_pdf(data: &[u8]) -> bool {
@@ -79,14 +77,14 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
 
     let mut off = 76usize;
     if has_idlist {
-        if off + 2 > data.len() {
+        if off.checked_add(2).is_none_or(|e| e > data.len()) {
             return;
         }
         let sz = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
-        off = off.saturating_add(2 + sz);
+        off = off.saturating_add(2).saturating_add(sz);
     }
     if has_link_info {
-        if off + 4 > data.len() {
+        if off.checked_add(4).is_none_or(|e| e > data.len()) {
             return;
         }
         let sz = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
@@ -94,7 +92,7 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
     }
 
     let mut read_counted = |present: bool| -> String {
-        if !present || off + 2 > data.len() {
+        if !present || off.checked_add(2).is_none_or(|e| e > data.len()) {
             return String::new();
         }
         let chars = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
@@ -103,8 +101,10 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
             let bytes = chars.saturating_mul(2);
             let end = off.saturating_add(bytes).min(data.len());
             let u16s: Vec<u16> = data[off..end]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             off = end;
             String::from_utf16_lossy(&u16s)
@@ -118,11 +118,11 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
 
     let _name = read_counted(has_name);
     let rel_path = read_counted(has_rel_path);
-    let _work_dir = read_counted(has_working_dir);
+    let work_dir = read_counted(has_working_dir);
     let args = read_counted(has_arguments);
     let _icon = read_counted(has_icon_loc);
 
-    let combined = format!("{rel_path} {args}");
+    let combined = format!("{rel_path} {work_dir} {args}");
     let lower = combined.to_ascii_lowercase();
 
     const LOLBINS: &[&str] = &[
@@ -130,6 +130,8 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
         "pwsh",
         "mshta",
         "cmd.exe",
+        "cmd /c",
+        "cmd /k",
         "wscript",
         "cscript",
         "conhost",
@@ -138,6 +140,7 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
         "certutil",
         "bitsadmin",
         "forfiles",
+        "curl.exe",
     ];
     let invokes_lolbin = LOLBINS.iter().any(|l| lower.contains(l));
     let hidden_window = show_cmd == 7; // SW_SHOWMINNOACTIVE
@@ -184,7 +187,7 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
 /// Inspects Office Open XML (ZIP-backed `.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`) structure
 /// for VBA auto-execution macros, external template injection, and Excel DDE/formula execution.
 pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(data)) else {
+    let Some((_, entries)) = parse_zip_directory(data, 256) else {
         return false;
     };
 
@@ -193,13 +196,14 @@ pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
     let mut vba_autoexec = false;
     let mut remote_template = false;
     let mut excel_dde = false;
+    let mut total_bytes_read = 0usize;
+    const MAX_OOXML_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
-    let count = archive.len().min(256);
-    for idx in 0..count {
-        let Ok(mut entry) = archive.by_index(idx) else {
-            continue;
-        };
-        let name = entry.name().to_ascii_lowercase();
+    for entry in &entries {
+        if total_bytes_read >= MAX_OOXML_TOTAL_BYTES {
+            break;
+        }
+        let name = entry.name.to_ascii_lowercase();
         if name == "[content_types].xml"
             || name.starts_with("word/")
             || name.starts_with("xl/")
@@ -208,11 +212,14 @@ pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
             is_ooxml = true;
         }
 
-        // Cap individual XML/VBA inspection to 2 MiB to prevent memory abuse.
-        let mut buf = Vec::new();
+        // Cap per-entry and cumulative XML/VBA extraction to prevent memory abuse.
+        let remaining = (MAX_OOXML_TOTAL_BYTES - total_bytes_read) as u64;
         if name.ends_with("vbaproject.bin") {
             has_vba = true;
-            let _ = entry.by_ref().take(2 * 1024 * 1024).read_to_end(&mut buf);
+            let Some(buf) = decompress_zip_entry(data, entry, (2 * 1024 * 1024).min(remaining)) else {
+                continue;
+            };
+            total_bytes_read += buf.len();
             let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
             let auto_hit = [
                 "autoopen",
@@ -237,7 +244,10 @@ pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
                 vba_autoexec = true;
             }
         } else if name.ends_with(".rels") {
-            let _ = entry.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            let Some(buf) = decompress_zip_entry(data, entry, (256 * 1024).min(remaining)) else {
+                continue;
+            };
+            total_bytes_read += buf.len();
             let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
             if low.contains("targetmode=\"external\"")
                 && (low.contains("attachedtemplate") || low.contains("oleobject") || low.contains("mhtml:"))
@@ -246,7 +256,10 @@ pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
                 remote_template = true;
             }
         } else if name.ends_with(".xml") && (name.starts_with("word/") || name.starts_with("xl/")) {
-            let _ = entry.by_ref().take(512 * 1024).read_to_end(&mut buf);
+            let Some(buf) = decompress_zip_entry(data, entry, (512 * 1024).min(remaining)) else {
+                continue;
+            };
+            total_bytes_read += buf.len();
             let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
             if low.contains("ddeauto")
                 || (low.contains("cmd|") && low.contains("!a0"))
@@ -304,10 +317,45 @@ pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
     is_ooxml
 }
 
-/// Scans PDF structure for active JavaScript, Launch, OpenAction, and embedded payload combos.
+/// Decodes PDF Name `#XX` hex escapes (e.g. `/Java#53cript` -> `/JavaScript`) to defeat PDF token obfuscation.
+fn decode_pdf_name_hex(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (pdf_hex(bytes[i + 1]), pdf_hex(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn pdf_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Scans PDF structure (after decoding PDF `#XX` name hex escapes) for active JavaScript,
+/// Launch, OpenAction, and embedded payload combos.
 pub fn analyze_pdf(data: &[u8], out: &mut Vec<Finding>) {
     let slice = &data[..data.len().min(2 * 1024 * 1024)];
-    let text = String::from_utf8_lossy(slice);
+    let raw = String::from_utf8_lossy(slice);
+    let text = if raw.contains('#') {
+        decode_pdf_name_hex(&raw)
+    } else {
+        raw.into_owned()
+    };
     let has_js = text.contains("/JavaScript") || text.contains("/JS ") || text.contains("/JS(") || text.contains("/JS<");
     let has_auto = text.contains("/OpenAction") || text.contains("/AA ") || text.contains("/AA<<");
     let has_launch = text.contains("/Launch");

@@ -38,7 +38,7 @@ pub fn looks_like_pe(data: &[u8]) -> bool {
         return false;
     }
     let pe_off = read_u32(data, 0x3C).unwrap_or(0) as usize;
-    pe_off + 4 <= data.len() && &data[pe_off..pe_off + 4] == b"PE\0\0"
+    pe_off.checked_add(4).is_some_and(|end| end <= data.len()) && &data[pe_off..pe_off + 4] == b"PE\0\0"
 }
 
 pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<PeSummary> {
@@ -46,15 +46,15 @@ pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<Pe
         return None;
     }
     let pe_off = read_u32(data, 0x3C)? as usize;
-    if pe_off + 24 > data.len() || &data[pe_off..pe_off + 4] != b"PE\0\0" {
+    let opt_off = pe_off.checked_add(24)?;
+    if opt_off > data.len() || &data[pe_off..pe_off + 4] != b"PE\0\0" {
         return None;
     }
 
     let num_sections = read_u16(data, pe_off + 6)? as usize;
     let opt_size = read_u16(data, pe_off + 20)? as usize;
-    let opt_off = pe_off + 24;
 
-    if opt_size < 96 || opt_off + opt_size > data.len() {
+    if opt_size < 96 || opt_off.checked_add(opt_size).is_none_or(|end| end > data.len()) {
         out.push(Finding::new(
             "PE.MALFORMED_HEADER",
             Category::PeHeuristic,
@@ -111,13 +111,15 @@ pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<Pe
         ));
     }
 
-    let sec_table_off = opt_off + opt_size;
+    let sec_table_off = opt_off.checked_add(opt_size)?;
     let capped_sections = num_sections.min(MAX_SECTIONS);
     let mut sections = Vec::with_capacity(capped_sections);
 
     for i in 0..capped_sections {
-        let s_off = sec_table_off + i * 40;
-        if s_off + 40 > data.len() {
+        let Some(s_off) = sec_table_off.checked_add(i * 40) else {
+            break;
+        };
+        if s_off.checked_add(40).is_none_or(|end| end > data.len()) {
             out.push(Finding::new(
                 "PE.TRUNCATED_SECTIONS",
                 Category::PeHeuristic,
@@ -154,78 +156,82 @@ pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<Pe
         });
     }
 
-    // Parse Import Directory (bounds-checked, zero-copy) and build Mandiant imphash sequence.
+    // Parse Import Directory (bounds-checked, zero-copy) and build Mandiant imphash buffer with 1 allocation.
     let mut imported_functions = HashSet::new();
-    let mut imphash_entries: Vec<String> = Vec::new();
+    let mut imphash_buf = String::new();
     let mut total_imports = 0usize;
-    if imp_rva != 0 {
-        if let Some(mut off) = rva_to_offset(imp_rva, &sections) {
-            for _ in 0..MAX_IMPORT_DLLS {
-                if off + 20 > data.len() {
-                    break;
-                }
-                let ilt_rva = read_u32(data, off).unwrap_or(0);
-                let name_rva = read_u32(data, off + 12).unwrap_or(0);
-                let iat_rva = read_u32(data, off + 16).unwrap_or(0);
-                if ilt_rva == 0 && name_rva == 0 && iat_rva == 0 {
-                    break;
-                }
-                let dll_stem = rva_to_offset(name_rva, &sections)
-                    .map(|no| normalize_imphash_dll(&read_cstr(data, no, 128)))
-                    .unwrap_or_default();
-                let thunk_rva = if ilt_rva != 0 { ilt_rva } else { iat_rva };
-                if let Some(mut t_off) = rva_to_offset(thunk_rva, &sections) {
-                    let step = if is_64bit { 8 } else { 4 };
-                    for _ in 0..MAX_IMPORTS_PER_DLL {
-                        if t_off + step > data.len() {
-                            break;
-                        }
-                        let val = if is_64bit {
-                            read_u64(data, t_off).unwrap_or(0)
-                        } else {
-                            read_u32(data, t_off).unwrap_or(0) as u64
-                        };
-                        if val == 0 {
-                            break;
-                        }
-                        let is_ordinal = if is_64bit {
-                            (val & (1u64 << 63)) != 0
-                        } else {
-                            (val & (1u64 << 31)) != 0
-                        };
-                        total_imports += 1;
-                        if is_ordinal {
-                            if !dll_stem.is_empty() {
-                                let ord = (val & 0xFFFF) as u16;
-                                imphash_entries.push(format!("{dll_stem}.ord{ord}"));
-                            }
-                        } else {
-                            let hint_rva = (val & 0x7FFF_FFFF) as u32;
-                            if let Some(h_off) = rva_to_offset(hint_rva, &sections) {
-                                if h_off + 2 < data.len() {
-                                    let fname = read_cstr(data, h_off + 2, 128);
-                                    if !fname.is_empty() {
-                                        let low = fname.to_ascii_lowercase();
-                                        if !dll_stem.is_empty() {
-                                            imphash_entries.push(format!("{dll_stem}.{low}"));
-                                        }
-                                        imported_functions.insert(low);
-                                    }
-                                }
-                            }
-                        }
-                        t_off += step;
-                    }
-                }
-                off += 20;
+    if imp_rva != 0
+        && let Some(mut off) = rva_to_offset(imp_rva, &sections)
+    {
+        for _ in 0..MAX_IMPORT_DLLS {
+            if off.checked_add(20).is_none_or(|end| end > data.len()) {
+                break;
             }
+            let ilt_rva = read_u32(data, off).unwrap_or(0);
+            let name_rva = read_u32(data, off + 12).unwrap_or(0);
+            let iat_rva = read_u32(data, off + 16).unwrap_or(0);
+            if ilt_rva == 0 && name_rva == 0 && iat_rva == 0 {
+                break;
+            }
+            let dll_stem = rva_to_offset(name_rva, &sections)
+                .map(|no| normalize_imphash_dll(&read_cstr(data, no, 128)))
+                .unwrap_or_default();
+            let thunk_rva = if ilt_rva != 0 { ilt_rva } else { iat_rva };
+            if let Some(mut t_off) = rva_to_offset(thunk_rva, &sections) {
+                let step = if is_64bit { 8 } else { 4 };
+                for _ in 0..MAX_IMPORTS_PER_DLL {
+                    if t_off.checked_add(step).is_none_or(|end| end > data.len()) {
+                        break;
+                    }
+                    let val = if is_64bit {
+                        read_u64(data, t_off).unwrap_or(0)
+                    } else {
+                        read_u32(data, t_off).unwrap_or(0) as u64
+                    };
+                    if val == 0 {
+                        break;
+                    }
+                    let is_ordinal = if is_64bit {
+                        (val & (1u64 << 63)) != 0
+                    } else {
+                        (val & (1u64 << 31)) != 0
+                    };
+                    total_imports += 1;
+                    if is_ordinal {
+                        if !dll_stem.is_empty() {
+                            if !imphash_buf.is_empty() {
+                                imphash_buf.push(',');
+                            }
+                            use std::fmt::Write;
+                            let _ = write!(&mut imphash_buf, "{dll_stem}.ord{}", (val & 0xFFFF) as u16);
+                        }
+                    } else {
+                        let hint_rva = (val & 0x7FFF_FFFF) as u32;
+                        if let Some(h_off) = rva_to_offset(hint_rva, &sections)
+                            && h_off + 2 < data.len()
+                        {
+                            let fname = read_cstr(data, h_off + 2, 128);
+                            if !fname.is_empty() {
+                                let low = fname.to_ascii_lowercase();
+                                if !dll_stem.is_empty() {
+                                    if !imphash_buf.is_empty() {
+                                        imphash_buf.push(',');
+                                    }
+                                    imphash_buf.push_str(&dll_stem);
+                                    imphash_buf.push('.');
+                                    imphash_buf.push_str(&low);
+                                }
+                                imported_functions.insert(low);
+                            }
+                        }
+                    }
+                    t_off += step;
+                }
+            }
+            off += 20;
         }
     }
-    let imphash = if imphash_entries.is_empty() {
-        None
-    } else {
-        Some(md5_hex(imphash_entries.join(",").as_bytes()))
-    };
+    let imphash = (!imphash_buf.is_empty()).then(|| md5_hex(imphash_buf.as_bytes()));
 
     // --- Heuristic Evaluation ---
     let mut max_code_or_large_entropy = 0.0f64;
@@ -509,7 +515,7 @@ pub fn md5_hex(input: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -588,25 +594,29 @@ fn rva_to_offset(rva: u32, sections: &[PeSection]) -> Option<usize> {
 }
 
 fn read_u16(data: &[u8], off: usize) -> Option<u16> {
-    let slice: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+    let slice: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
     Some(u16::from_le_bytes(slice))
 }
 
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-    let slice: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+    let slice: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
     Some(u32::from_le_bytes(slice))
 }
 
 fn read_u64(data: &[u8], off: usize) -> Option<u64> {
-    let slice: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
+    let slice: [u8; 8] = data.get(off..off.checked_add(8)?)?.try_into().ok()?;
     Some(u64::from_le_bytes(slice))
 }
 
 fn read_cstr(data: &[u8], off: usize, max_len: usize) -> String {
+    if off >= data.len() {
+        return String::new();
+    }
+    let limit = data.len().min(off.saturating_add(max_len));
     let end = data
-        .get(off..data.len().min(off + max_len))
+        .get(off..limit)
         .and_then(|s| s.iter().position(|&b| b == 0))
         .map(|p| off + p)
-        .unwrap_or_else(|| data.len().min(off + max_len));
+        .unwrap_or(limit);
     String::from_utf8_lossy(&data[off..end]).into_owned()
 }

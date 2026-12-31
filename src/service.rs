@@ -4,8 +4,27 @@
 
 use std::path::Path;
 
+use crate::util::{ensure_safe_local_mutation_path, to_wide_str as to_wide};
+
 pub const SERVICE_NAME: &str = "RubberAV";
-pub const SERVICE_DISPLAY_NAME: &str = "Rubber Antivirus Protection";
+pub const SERVICE_DISPLAY_NAME: &str = "RubberAV Antivirus Protection";
+
+/// Validates an executable path before passing it into SCM `CreateServiceW(lpBinaryPathName)`.
+/// Rejects relative, UNC/device, non-existent, symlinked, or quote/control-character paths.
+pub fn validate_service_binary_path(exe_path: &Path) -> Result<(), String> {
+    if !exe_path.is_absolute() {
+        return Err("Service binary path must be absolute".to_string());
+    }
+    let raw = exe_path.to_string_lossy();
+    if raw.contains('"') || raw.chars().any(|c| c.is_control()) {
+        return Err("Service binary path contains disallowed quote or control characters".to_string());
+    }
+    ensure_safe_local_mutation_path(exe_path)?;
+    if !exe_path.is_file() {
+        return Err(format!("Service binary does not exist: '{}'", exe_path.display()));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceStateInfo {
@@ -85,6 +104,7 @@ pub fn query_service_status() -> Result<ServiceStateInfo, String> {
 
 #[cfg(windows)]
 pub fn install_service(exe_path: &Path) -> Result<(), String> {
+    validate_service_binary_path(exe_path)?;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Services::{
@@ -142,40 +162,59 @@ pub fn install_service(_exe_path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn uninstall_service() -> Result<(), String> {
+fn with_service<T>(
+    svc_access: u32,
+    admin_hint: Option<&str>,
+    f: impl FnOnce(windows_sys::Win32::System::Services::SC_HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_ALL_ACCESS,
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
     };
 
-    let _ = stop_service();
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
     if scm.is_null() {
         let err = unsafe { GetLastError() };
-        if err == ERROR_ACCESS_DENIED {
-            return Err("Administrator privileges required to uninstall the Windows Service".to_string());
+        if err == ERROR_ACCESS_DENIED
+            && let Some(msg) = admin_hint
+        {
+            return Err(msg.to_string());
         }
         return Err(format!("OpenSCManagerW failed (Win32 error {err})"));
     }
     let name_w = to_wide(SERVICE_NAME);
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
+    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), svc_access) };
     if svc.is_null() {
         let err = unsafe { GetLastError() };
         unsafe { CloseServiceHandle(scm) };
         return Err(format!("OpenServiceW failed (Win32 error {err})"));
     }
-    let ok = unsafe { DeleteService(svc) };
-    let err = unsafe { GetLastError() };
+    let res = f(svc);
     unsafe {
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }
-    if ok == 0 {
-        return Err(format!("DeleteService failed (Win32 error {err})"));
-    }
-    Ok(())
+    res
+}
+
+#[cfg(windows)]
+pub fn uninstall_service() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Services::{DeleteService, SERVICE_ALL_ACCESS};
+
+    let _ = stop_service();
+    with_service(
+        SERVICE_ALL_ACCESS,
+        Some("Administrator privileges required to uninstall the Windows Service"),
+        |svc| {
+            if unsafe { DeleteService(svc) } == 0 {
+                Err(format!("DeleteService failed (Win32 error {})", unsafe { GetLastError() }))
+            } else {
+                Ok(())
+            }
+        },
+    )
 }
 
 #[cfg(not(windows))]
@@ -187,32 +226,15 @@ pub fn uninstall_service() -> Result<(), String> {
 pub fn start_service() -> Result<(), String> {
     use std::ptr::null;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, StartServiceW, SC_MANAGER_CONNECT,
-        SERVICE_START,
-    };
+    use windows_sys::Win32::System::Services::{StartServiceW, SERVICE_START};
 
-    let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
-    if scm.is_null() {
-        return Err(format!("OpenSCManagerW failed (Win32 error {})", unsafe { GetLastError() }));
-    }
-    let name_w = to_wide(SERVICE_NAME);
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_START) };
-    if svc.is_null() {
-        let err = unsafe { GetLastError() };
-        unsafe { CloseServiceHandle(scm) };
-        return Err(format!("OpenServiceW failed (Win32 error {err})"));
-    }
-    let ok = unsafe { StartServiceW(svc, 0, null()) };
-    let err = unsafe { GetLastError() };
-    unsafe {
-        CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
-    }
-    if ok == 0 {
-        return Err(format!("StartServiceW failed (Win32 error {err})"));
-    }
-    Ok(())
+    with_service(SERVICE_START, None, |svc| {
+        if unsafe { StartServiceW(svc, 0, null()) } == 0 {
+            Err(format!("StartServiceW failed (Win32 error {})", unsafe { GetLastError() }))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -223,35 +245,22 @@ pub fn start_service() -> Result<(), String> {
 #[cfg(windows)]
 pub fn stop_service() -> Result<(), String> {
     use std::mem::zeroed;
-    use std::ptr::null;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
+        ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
     };
 
-    let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
-    if scm.is_null() {
-        return Err(format!("OpenSCManagerW failed (Win32 error {})", unsafe { GetLastError() }));
-    }
-    let name_w = to_wide(SERVICE_NAME);
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_STOP) };
-    if svc.is_null() {
-        let err = unsafe { GetLastError() };
-        unsafe { CloseServiceHandle(scm) };
-        return Err(format!("OpenServiceW failed (Win32 error {err})"));
-    }
-    let mut status: SERVICE_STATUS = unsafe { zeroed() };
-    let ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
-    let err = unsafe { GetLastError() };
-    unsafe {
-        CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
-    }
-    if ok == 0 {
-        return Err(format!("ControlService(STOP) failed (Win32 error {err})"));
-    }
-    Ok(())
+    with_service(SERVICE_STOP, None, |svc| {
+        let mut status: SERVICE_STATUS = unsafe { zeroed() };
+        if unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            Err(format!(
+                "ControlService(STOP) failed (Win32 error {})",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -277,8 +286,9 @@ where
         SERVICE_WIN32_OWN_PROCESS,
     };
 
+    type ServiceWorkerFn = Box<dyn Fn(&AtomicBool) + Send + Sync>;
     static STOP_FLAG: AtomicBool = AtomicBool::new(false);
-    static WORKER_FN: OnceLock<Box<dyn Fn(&AtomicBool) + Send + Sync>> = OnceLock::new();
+    static WORKER_FN: OnceLock<ServiceWorkerFn> = OnceLock::new();
     static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
 
     let _ = WORKER_FN.set(Box::new(worker));
@@ -361,9 +371,4 @@ where
     F: Fn(&std::sync::atomic::AtomicBool) + Send + Sync + 'static,
 {
     Err("Windows Service runtime requires Windows".to_string())
-}
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }

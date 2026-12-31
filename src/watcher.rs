@@ -13,6 +13,9 @@ use crate::cache::ScanCache;
 use crate::exclusions::normalize_path_str;
 use crate::quarantine::QuarantineVault;
 use crate::scanner::{ScanConfig, ScanEngine};
+use crate::util::path_matches_prefix;
+#[cfg(windows)]
+use crate::util::to_wide_path;
 use crate::verdict::{Severity, Verdict};
 
 #[derive(Debug, Clone)]
@@ -105,6 +108,10 @@ pub struct ShieldHandle {
 impl ShieldHandle {
     /// Signals all kernel watchers to cancel overlapped I/O and joins all threads cleanly.
     pub fn stop(mut self) -> ShieldStats {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> ShieldStats {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         unsafe {
@@ -122,12 +129,9 @@ impl ShieldHandle {
             }
         }
         #[cfg(not(windows))]
-        {
-            for t in self.watcher_threads.drain(..) {
-                let _ = t.join();
-            }
+        for t in self.watcher_threads.drain(..) {
+            let _ = t.join();
         }
-
         self.dispatcher_thread
             .take()
             .and_then(|t| t.join().ok())
@@ -137,25 +141,7 @@ impl ShieldHandle {
 
 impl Drop for ShieldHandle {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-            use windows_sys::Win32::System::Threading::SetEvent;
-            if self.stop_event != 0 {
-                SetEvent(self.stop_event as HANDLE);
-            }
-            for t in self.watcher_threads.drain(..) {
-                let _ = t.join();
-            }
-            if self.stop_event != 0 {
-                CloseHandle(self.stop_event as HANDLE);
-                self.stop_event = 0;
-            }
-        }
-        if let Some(t) = self.dispatcher_thread.take() {
-            let _ = t.join();
-        }
+        let _ = self.shutdown_inner();
     }
 }
 
@@ -222,13 +208,25 @@ impl RealtimeShield {
                         .unwrap_or_else(|| "root".to_string())
                 ))
                 .spawn(move || {
-                    watch_dir_windows(
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
+                    };
+                    watch_dir_overlapped(
                         &dir_clone,
                         recursive,
                         stop_event,
                         &stop_clone,
-                        tx_clone,
                         ready_tx,
+                        |action, full| {
+                            if matches!(
+                                action,
+                                FILE_ACTION_ADDED
+                                    | FILE_ACTION_MODIFIED
+                                    | FILE_ACTION_RENAMED_NEW_NAME
+                            ) {
+                                let _ = tx_clone.send(full);
+                            }
+                        },
                     );
                 })
                 .map_err(|e| format!("Failed to spawn watcher thread: {e}"))?;
@@ -381,8 +379,8 @@ where
                     let mut quarantined_id = None;
                     if verdict.severity == Severity::Malicious && !verdict.excluded {
                         stats.threats_detected += 1;
-                        if auto_quarantine {
-                            if let Some(ref qv) = vault {
+                        if auto_quarantine
+                            && let Some(ref qv) = vault {
                                 match qv.quarantine_file(&path, &verdict) {
                                     Ok(rec) => {
                                         stats.files_quarantined += 1;
@@ -397,7 +395,6 @@ where
                                     }
                                 }
                             }
-                        }
                     }
                     on_event(ShieldEvent::Scanned {
                         verdict,
@@ -433,39 +430,37 @@ where
 
 fn should_ignore(path: &Path, ignore_norms: &[String]) -> bool {
     let norm = normalize_path_str(&path.to_string_lossy());
-    if ignore_norms.iter().any(|pref| {
-        norm == *pref
-            || (norm.len() > pref.len()
-                && norm.starts_with(pref)
-                && norm.as_bytes()[pref.len()] == b'\\')
-    }) {
+    if ignore_norms.iter().any(|pref| path_matches_prefix(&norm, pref)) {
         return true;
     }
 
     // Skip in-flight browser partial download files; they are scanned immediately on final rename.
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if matches!(
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && matches!(
             ext.to_ascii_lowercase().as_str(),
             "crdownload" | "opdownload" | "part" | "partial"
-        ) {
-            return true;
-        }
+        )
+    {
+        return true;
     }
     false
 }
 
+/// Shared overlapped `ReadDirectoryChangesW` kernel watcher used by both `RealtimeShield` and `RansomwareGuard`.
 #[cfg(windows)]
-fn watch_dir_windows(
+pub(crate) fn watch_dir_overlapped<F>(
     root: &Path,
     recursive: bool,
     stop_event: usize,
     stop_flag: &AtomicBool,
-    tx: mpsc::Sender<PathBuf>,
     ready_tx: mpsc::Sender<Result<(), String>>,
-) {
-    use std::ffi::c_void;
+    mut on_record: F,
+) where
+    F: FnMut(u32, PathBuf),
+{
+    use std::ffi::{c_void, OsString};
     use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE,
@@ -482,12 +477,7 @@ fn watch_dir_windows(
         CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
     };
 
-    let wide: Vec<u16> = root
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
+    let wide = to_wide_path(root);
     let dir_handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -515,11 +505,10 @@ fn watch_dir_windows(
         return;
     }
 
-    // 64 KiB aligned buffer for FILE_NOTIFY_INFORMATION records.
     let mut buf = vec![0u32; 16 * 1024];
     let notify_filter =
         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
-    let watch_subtree = if recursive { 1 } else { 0 };
+    let watch_subtree = i32::from(recursive);
     let mut signaled_ready = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -551,7 +540,6 @@ fn watch_dir_windows(
                 break;
             }
         }
-
         if !signaled_ready {
             signaled_ready = true;
             let _ = ready_tx.send(Ok(()));
@@ -559,7 +547,6 @@ fn watch_dir_windows(
 
         let handles: [HANDLE; 2] = [io_event, stop_event as HANDLE];
         let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-
         if wait_res == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
             unsafe {
                 CancelIoEx(dir_handle, &overlapped);
@@ -568,17 +555,13 @@ fn watch_dir_windows(
             }
             break;
         }
-
         if wait_res != WAIT_OBJECT_0 {
             break;
         }
 
         let mut bytes_returned = 0u32;
-        let res = unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut bytes_returned, 0) };
-        if res == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NOTIFY_ENUM_DIR {
-                // Kernel buffer overflow during massive write storm; keep watching.
+        if unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut bytes_returned, 0) } == 0 {
+            if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
                 continue;
             }
             break;
@@ -587,54 +570,33 @@ fn watch_dir_windows(
             continue;
         }
 
-        let raw_bytes = unsafe {
-            std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_returned as usize)
-        };
-        parse_notify_records(root, raw_bytes, &tx);
+        let raw =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_returned as usize) };
+        let mut offset = 0usize;
+        while offset + 12 <= raw.len() {
+            let next_off = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as usize;
+            let action = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap());
+            let name_len = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap()) as usize;
+            let ns = offset + 12;
+            let ne = ns.saturating_add(name_len);
+            if ne <= raw.len() {
+                let u16s: Vec<u16> = raw[ns..ne]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                on_record(action, root.join(OsString::from_wide(&u16s)));
+            }
+            if next_off == 0 {
+                break;
+            }
+            offset = offset.saturating_add(next_off);
+        }
     }
 
     unsafe {
         CloseHandle(io_event);
         CloseHandle(dir_handle);
-    }
-}
-
-#[cfg(windows)]
-fn parse_notify_records(root: &Path, raw: &[u8], tx: &mpsc::Sender<PathBuf>) {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
-    };
-
-    let mut offset = 0usize;
-    while offset + 12 <= raw.len() {
-        let next_entry_offset =
-            u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as usize;
-        let action = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap());
-        let name_byte_len =
-            u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap()) as usize;
-
-        let name_start = offset + 12;
-        let name_end = name_start.saturating_add(name_byte_len);
-        if name_end <= raw.len()
-            && matches!(
-                action,
-                FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
-            )
-        {
-            let mut u16s = Vec::with_capacity(name_byte_len / 2);
-            for pair in raw[name_start..name_end].chunks_exact(2) {
-                u16s.push(u16::from_le_bytes([pair[0], pair[1]]));
-            }
-            let rel = OsString::from_wide(&u16s);
-            let full = root.join(rel);
-            let _ = tx.send(full);
-        }
-
-        if next_entry_offset == 0 {
-            break;
-        }
-        offset = offset.saturating_add(next_entry_offset);
     }
 }

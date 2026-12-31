@@ -2,13 +2,13 @@
 //! burst detection, and compressed content-addressed document backups with automatic rollback.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -19,6 +19,10 @@ use crate::behavior::{is_protected_process, suspend_process};
 use crate::exclusions::normalize_path_str;
 use crate::pe::shannon_entropy;
 use crate::signatures::{hex_encode, sha256_bytes};
+use crate::util::{
+    ensure_safe_local_mutation_path, now_epoch_secs, to_wide_path, unique_temp_sibling,
+    wide_cstr_to_string, write_atomic_safe,
+};
 use crate::verdict::json_escape;
 
 const BACKUPS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("doc_backups");
@@ -49,6 +53,8 @@ const PROTECTED_EXTS: &[&str] = &[
 const RANSOM_EXTS: &[&str] = &[
     "locked", "enc", "encrypted", "crypt", "crypted", "crypto", "locky", "wncry", "wannacry",
     "ryuk", "lockbit", "blackcat", "akira", "conti", "revil", "cerber", "zepto", "dharma",
+    "blackbasta", "basta", "play", "rhysida", "medusa", "clop", "ciop", "bianlian", "royal",
+    "cactus", "hunters", "8base", "qilin", "dragonforce", "lynx", "safepay",
 ];
 
 #[derive(Debug, Clone)]
@@ -173,6 +179,9 @@ impl BackupVault {
 
     /// Snapshots a single document if eligible, returning its BackupEntry.
     pub fn backup_file(&self, path: &Path, max_file_bytes: u64) -> Result<Option<BackupEntry>, String> {
+        if ensure_safe_local_mutation_path(path).is_err() {
+            return Ok(None);
+        }
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(_) => return Ok(None),
@@ -186,15 +195,24 @@ impl BackupVault {
         let blob_path = self.blob_path(&sha256);
 
         if !blob_path.exists() {
-            let tmp = blob_path.with_extension("gz.tmp");
+            let tmp = unique_temp_sibling(&blob_path, "gz");
             {
-                let f = File::create(&tmp).map_err(|e| e.to_string())?;
+                let f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .map_err(|e| e.to_string())?;
                 let mut enc = GzEncoder::new(f, Compression::fast());
                 enc.write_all(&data).map_err(|e| e.to_string())?;
                 let f = enc.finish().map_err(|e| e.to_string())?;
                 f.sync_all().map_err(|e| e.to_string())?;
             }
-            fs::rename(&tmp, &blob_path).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::rename(&tmp, &blob_path) {
+                let _ = fs::remove_file(&tmp);
+                if !blob_path.exists() {
+                    return Err(e.to_string());
+                }
+            }
         }
 
         let entry = BackupEntry {
@@ -272,18 +290,20 @@ impl BackupVault {
 
     /// Restores a single backed-up file if missing or modified (verifies SHA-256).
     pub fn restore_entry(&self, entry: &BackupEntry) -> Result<bool, String> {
+        ensure_safe_local_mutation_path(&entry.original_path)?;
         // Skip restore if file already exists with identical clean SHA-256.
-        if let Ok(existing) = fs::read(&entry.original_path) {
-            if sha256_bytes(&existing) == entry.sha256 {
+        if let Ok(existing) = fs::read(&entry.original_path)
+            && sha256_bytes(&existing) == entry.sha256 {
                 return Ok(false);
             }
-        }
         let blob_path = self.blob_path(&entry.sha256);
         let f = File::open(&blob_path)
             .map_err(|e| format!("Backup blob missing for '{}': {e}", entry.original_path.display()))?;
-        let mut dec = GzDecoder::new(f);
-        let mut plaintext = Vec::with_capacity(entry.file_size as usize);
-        dec.read_to_end(&mut plaintext).map_err(|e| e.to_string())?;
+        let dec = GzDecoder::new(f);
+        let mut plaintext = Vec::with_capacity((entry.file_size as usize).min(16 * 1024 * 1024));
+        dec.take(entry.file_size.saturating_add(1))
+            .read_to_end(&mut plaintext)
+            .map_err(|e| e.to_string())?;
 
         if sha256_bytes(&plaintext) != entry.sha256 {
             return Err(format!(
@@ -292,22 +312,7 @@ impl BackupVault {
             ));
         }
 
-        if let Some(parent) = entry.original_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = entry.original_path.with_extension("rubber_rollback.tmp");
-        {
-            let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
-            out.write_all(&plaintext).map_err(|e| e.to_string())?;
-            out.sync_all().map_err(|e| e.to_string())?;
-        }
-        if entry.original_path.exists() {
-            let _ = fs::remove_file(&entry.original_path);
-        }
-        fs::rename(&tmp, &entry.original_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            e.to_string()
-        })?;
+        write_atomic_safe(&entry.original_path, &plaintext, "rollback", true)?;
         Ok(true)
     }
 
@@ -354,6 +359,24 @@ pub fn is_canary_path(path: &Path) -> bool {
         .and_then(|n| n.to_str())
         .map(|n| CANARY_NAMES.iter().any(|c| c.eq_ignore_ascii_case(n)))
         .unwrap_or(false)
+}
+
+/// Returns `true` when an already-compressed structured file (OOXML, PDF, PNG, JPEG) loses its
+/// required file header magic bytes, catching in-place ransomware encryption of high-entropy docs.
+pub fn has_corrupted_structured_magic(path: &Path, bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "docx" | "xlsx" | "pptx" | "zip" | "odt" | "ods" | "odp" => !bytes.starts_with(b"PK"),
+        "pdf" => !bytes[..bytes.len().min(64)].windows(5).any(|w| w == b"%PDF-"),
+        "png" => !bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => !bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -485,7 +508,30 @@ impl RansomwareGuard {
             let h = thread::Builder::new()
                 .name("rubber-ransom-watch".to_string())
                 .spawn(move || {
-                    watch_ransom_dir_windows(&dir_c, stop_event, &stop_c, tx_c, ready_tx);
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+                        FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+                    };
+                    crate::watcher::watch_dir_overlapped(
+                        &dir_c,
+                        true,
+                        stop_event,
+                        &stop_c,
+                        ready_tx,
+                        |action, full| {
+                            let ev = match action {
+                                FILE_ACTION_ADDED => Some(FsRawEvent::Added(full)),
+                                FILE_ACTION_MODIFIED => Some(FsRawEvent::Modified(full)),
+                                FILE_ACTION_REMOVED => Some(FsRawEvent::Removed(full)),
+                                FILE_ACTION_RENAMED_OLD_NAME => Some(FsRawEvent::RenamedOld(full)),
+                                FILE_ACTION_RENAMED_NEW_NAME => Some(FsRawEvent::RenamedNew(full)),
+                                _ => None,
+                            };
+                            if let Some(e) = ev {
+                                let _ = tx_c.send(e);
+                            }
+                        },
+                    );
                 })
                 .map_err(|e| format!("Failed to spawn ransomware watcher: {e}"))?;
             match ready_rx.recv() {
@@ -515,7 +561,6 @@ impl RansomwareGuard {
             .iter()
             .map(|p| normalize_path_str(&p.to_string_lossy()))
             .collect();
-        let internal_rollback_guard = Arc::new(Mutex::new(HashSet::<String>::new()));
 
         let engine_thread = thread::Builder::new()
             .name("rubber-ransom-engine".to_string())
@@ -529,7 +574,6 @@ impl RansomwareGuard {
                     planted_set,
                     files_backed_up,
                     canaries_planted,
-                    internal_rollback_guard,
                     on_alert,
                 )
             })
@@ -559,7 +603,6 @@ fn run_ransomware_engine<F>(
     canaries: HashSet<String>,
     files_backed_up: u64,
     canaries_planted: u64,
-    _guard: Arc<Mutex<HashSet<String>>>,
     on_alert: F,
 ) -> RansomwareStats
 where
@@ -613,7 +656,7 @@ where
 
         // Ignore our own temporary rollback writes and recently restored files.
         let path_str = path.to_string_lossy();
-        if path_str.ends_with(".rubber_rollback.tmp") {
+        if path_str.contains(".rubber_rollback_") && path_str.ends_with(".tmp") {
             continue;
         }
         let norm = normalize_path_str(&path_str);
@@ -632,7 +675,7 @@ where
             };
             if tampered {
                 let frozen_pids = if cfg.freeze_offenders {
-                    freeze_locking_processes(&[path.clone()])
+                    freeze_locking_processes(std::slice::from_ref(&path))
                 } else {
                     Vec::new()
                 };
@@ -666,40 +709,35 @@ where
         }
 
         // 2. Suspicious Rename / Ransomware Extension Detection.
-        if let FsRawEvent::RenamedNew(ref new_p) = ev {
-            if is_ransomware_extension(new_p) {
+        if let FsRawEvent::RenamedNew(ref new_p) = ev
+            && is_ransomware_extension(new_p) {
                 suspected_ransom_files.insert(new_p.clone());
                 rename_hits.push_back((now, new_p.clone()));
             }
-        }
-        if let FsRawEvent::Added(ref new_p) = ev {
-            if is_ransomware_extension(new_p) {
+        if let FsRawEvent::Added(ref new_p) = ev
+            && is_ransomware_extension(new_p) {
                 suspected_ransom_files.insert(new_p.clone());
                 rename_hits.push_back((now, new_p.clone()));
             }
-        }
 
-        // 3. High-Entropy Overwrite Detection on Backed-Up Documents.
-        if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_)) {
-            if let Some(baseline) = index.get(&norm) {
-                if let Ok(bytes) = fs::read(&path) {
-                    if !bytes.is_empty() {
-                        let new_ent = shannon_entropy(&bytes);
-                        if baseline.baseline_entropy < 6.2
-                            && new_ent >= 7.2
-                            && (new_ent - baseline.baseline_entropy) >= 1.5
-                        {
-                            entropy_hits.push_back((now, path.clone()));
-                        } else if new_ent < 6.5 {
-                            // Benign low-entropy user edit: keep backup snapshot fresh.
-                            if let Ok(Some(updated)) =
-                                vault.backup_file(&path, cfg.max_backup_file_bytes)
-                            {
-                                index.insert(norm.clone(), updated);
-                            }
-                        }
-                    }
-                }
+        // 3. High-Entropy Overwrite & Structured-Magic-Corruption Detection on Backed-Up Documents.
+        if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_))
+            && let Some(baseline) = index.get(&norm)
+            && let Ok(bytes) = fs::read(&path)
+            && !bytes.is_empty()
+        {
+            let new_ent = shannon_entropy(&bytes);
+            let entropy_spike = baseline.baseline_entropy < 6.2
+                && new_ent >= 7.2
+                && (new_ent - baseline.baseline_entropy) >= 1.5;
+            // Catches in-place encryption of already-compressed formats (.docx/.xlsx/.pdf/.png/.jpg).
+            let magic_corrupted = new_ent >= 7.4 && has_corrupted_structured_magic(&path, &bytes);
+            if entropy_spike || magic_corrupted {
+                entropy_hits.push_back((now, path.clone()));
+            } else if new_ent < 6.5
+                && let Ok(Some(updated)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
+            {
+                index.insert(norm.clone(), updated);
             }
         }
 
@@ -707,67 +745,53 @@ where
         let unique_entropy: HashSet<&PathBuf> = entropy_hits.iter().map(|(_, p)| p).collect();
         let unique_renames: HashSet<&PathBuf> = rename_hits.iter().map(|(_, p)| p).collect();
 
-        if unique_entropy.len() >= cfg.burst_threshold
+        let burst_hit = if unique_entropy.len() >= cfg.burst_threshold
             && now.duration_since(last_rollback) >= Duration::from_secs(1)
         {
             let affected: Vec<PathBuf> = unique_entropy.into_iter().cloned().collect();
-            let frozen_pids = if cfg.freeze_offenders {
-                freeze_locking_processes(&affected)
-            } else {
-                Vec::new()
-            };
-            let (restored, removed) = if cfg.auto_rollback {
-                perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored)
-            } else {
-                (Vec::new(), Vec::new())
-            };
             entropy_hits.clear();
-            suspected_ransom_files.clear();
-            last_rollback = Instant::now();
-            stats.alerts_triggered += 1;
-            stats.files_restored += restored.len() as u64;
-
-            on_alert(RansomwareAlert {
-                timestamp: now_epoch_secs(),
-                rule_id: "RANSOM.ENTROPY_BURST".to_string(),
-                detail: format!(
+            Some((
+                "RANSOM.ENTROPY_BURST",
+                format!(
                     "{} protected documents rapidly overwritten with high-entropy (encrypted) data within {}s",
                     affected.len(),
                     cfg.burst_window.as_secs()
                 ),
-                affected_paths: affected,
-                restored_files: restored,
-                removed_ransom_files: removed,
-                frozen_pids,
-            });
+                affected,
+            ))
         } else if unique_renames.len() >= cfg.burst_threshold
             && now.duration_since(last_rollback) >= Duration::from_secs(1)
         {
             let affected: Vec<PathBuf> = unique_renames.into_iter().cloned().collect();
-            let frozen_pids = if cfg.freeze_offenders {
-                freeze_locking_processes(&affected)
-            } else {
-                Vec::new()
-            };
+            rename_hits.clear();
+            Some((
+                "RANSOM.MASS_RENAME",
+                format!(
+                    "{} files rapidly renamed to ransomware extensions within {}s",
+                    affected.len(),
+                    cfg.burst_window.as_secs()
+                ),
+                affected,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((rule_id, detail, affected)) = burst_hit {
+            let frozen_pids = if cfg.freeze_offenders { freeze_locking_processes(&affected) } else { Vec::new() };
             let (restored, removed) = if cfg.auto_rollback {
                 perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored)
             } else {
                 (Vec::new(), Vec::new())
             };
-            rename_hits.clear();
             suspected_ransom_files.clear();
             last_rollback = Instant::now();
             stats.alerts_triggered += 1;
             stats.files_restored += restored.len() as u64;
-
             on_alert(RansomwareAlert {
                 timestamp: now_epoch_secs(),
-                rule_id: "RANSOM.MASS_RENAME".to_string(),
-                detail: format!(
-                    "{} files rapidly renamed to ransomware extensions within {}s",
-                    affected.len(),
-                    cfg.burst_window.as_secs()
-                ),
+                rule_id: rule_id.to_string(),
+                detail,
                 affected_paths: affected,
                 restored_files: restored,
                 removed_ransom_files: removed,
@@ -786,7 +810,12 @@ fn perform_rollback(
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut removed = Vec::new();
     for rf in suspected_ransom_files {
-        if rf.is_file() && fs::remove_file(rf).is_ok() {
+        if ensure_safe_local_mutation_path(rf).is_ok()
+            && fs::symlink_metadata(rf)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            && fs::remove_file(rf).is_ok()
+        {
             removed.push(rf.clone());
         }
     }
@@ -799,181 +828,15 @@ fn perform_rollback(
 }
 
 fn plant_canary_file(path: &Path) -> Result<(), String> {
+    ensure_safe_local_mutation_path(path)?;
     fs::write(path, CANARY_PAYLOAD).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     unsafe {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = to_wide_path(path);
         SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn watch_ransom_dir_windows(
-    root: &Path,
-    stop_event: usize,
-    stop_flag: &AtomicBool,
-    tx: mpsc::Sender<FsRawEvent>,
-    ready_tx: mpsc::Sender<Result<(), String>>,
-) {
-    use std::ffi::{c_void, OsString};
-    use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
-        FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
-    };
-
-    let wide: Vec<u16> = root
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dir_handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            null_mut(),
-        )
-    };
-    if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null() {
-        let _ = ready_tx.send(Err(format!(
-            "RansomwareGuard failed to open '{}'",
-            root.display()
-        )));
-        return;
-    }
-
-    let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if io_event.is_null() {
-        unsafe { CloseHandle(dir_handle) };
-        let _ = ready_tx.send(Err("CreateEventW failed".to_string()));
-        return;
-    }
-
-    let mut buf = vec![0u32; 16 * 1024];
-    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
-    let mut signaled_ready = false;
-
-    while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(io_event) };
-        let mut ov: OVERLAPPED = unsafe { zeroed() };
-        ov.hEvent = io_event;
-
-        let ok = unsafe {
-            ReadDirectoryChangesW(
-                dir_handle,
-                buf.as_mut_ptr() as *mut c_void,
-                (buf.len() * size_of::<u32>()) as u32,
-                1,
-                filter,
-                null_mut(),
-                &mut ov,
-                None,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                if !signaled_ready {
-                    let _ = ready_tx.send(Err(format!(
-                        "ReadDirectoryChangesW failed on '{}' (err {err})",
-                        root.display()
-                    )));
-                }
-                break;
-            }
-        }
-        if !signaled_ready {
-            signaled_ready = true;
-            let _ = ready_tx.send(Ok(()));
-        }
-
-        let handles: [HANDLE; 2] = [io_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
-            unsafe {
-                CancelIoEx(dir_handle, &ov);
-                let mut dummy = 0u32;
-                let _ = GetOverlappedResult(dir_handle, &ov, &mut dummy, 1);
-            }
-            break;
-        }
-        if wait != WAIT_OBJECT_0 {
-            break;
-        }
-
-        let mut bytes_ret = 0u32;
-        if unsafe { GetOverlappedResult(dir_handle, &ov, &mut bytes_ret, 0) } == 0 {
-            if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
-                continue;
-            }
-            break;
-        }
-        if bytes_ret == 0 {
-            continue;
-        }
-
-        let raw =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_ret as usize) };
-        let mut off = 0usize;
-        while off + 12 <= raw.len() {
-            let next_off = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
-            let action = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
-            let name_len = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()) as usize;
-            let ns = off + 12;
-            let ne = ns.saturating_add(name_len);
-            if ne <= raw.len() {
-                let u16s: Vec<u16> = raw[ns..ne]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let full = root.join(OsString::from_wide(&u16s));
-                let ev = match action {
-                    FILE_ACTION_ADDED => Some(FsRawEvent::Added(full)),
-                    FILE_ACTION_MODIFIED => Some(FsRawEvent::Modified(full)),
-                    FILE_ACTION_REMOVED => Some(FsRawEvent::Removed(full)),
-                    FILE_ACTION_RENAMED_OLD_NAME => Some(FsRawEvent::RenamedOld(full)),
-                    FILE_ACTION_RENAMED_NEW_NAME => Some(FsRawEvent::RenamedNew(full)),
-                    _ => None,
-                };
-                if let Some(e) = ev {
-                    let _ = tx.send(e);
-                }
-            }
-            if next_off == 0 {
-                break;
-            }
-            off = off.saturating_add(next_off);
-        }
-    }
-
-    unsafe {
-        CloseHandle(io_event);
-        CloseHandle(dir_handle);
-    }
 }
 
 fn encode_backup_entry(e: &BackupEntry) -> Vec<u8> {
@@ -1013,20 +876,11 @@ fn decode_backup_entry(data: &[u8]) -> Option<BackupEntry> {
     })
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Identifies non-protected processes currently holding open handles to `paths` via Windows Restart
 /// Manager (`RmGetList`) so Rubber can freeze an active encryptor before rolling back files.
 #[cfg(windows)]
 pub fn find_locking_pids(paths: &[PathBuf]) -> Vec<(u32, String)> {
-    use std::ffi::OsString;
     use std::mem::zeroed;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::RestartManager::{
@@ -1037,84 +891,31 @@ pub fn find_locking_pids(paths: &[PathBuf]) -> Vec<(u32, String)> {
     if paths.is_empty() {
         return Vec::new();
     }
-
     let mut session_handle: u32 = 0;
     let mut session_key = [0u16; (CCH_RM_SESSION_KEY + 1) as usize];
-    if unsafe { RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr()) } != ERROR_SUCCESS
-    {
+    if unsafe { RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr()) } != ERROR_SUCCESS {
         return Vec::new();
     }
 
-    let wide_paths: Vec<Vec<u16>> = paths
-        .iter()
-        .take(32)
-        .map(|p| {
-            p.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        })
-        .collect();
+    let wide_paths: Vec<Vec<u16>> = paths.iter().take(32).map(|p| to_wide_path(p)).collect();
     let ptrs: Vec<*const u16> = wide_paths.iter().map(|w| w.as_ptr()).collect();
-
-    let reg = unsafe {
-        RmRegisterResources(
-            session_handle,
-            ptrs.len() as u32,
-            ptrs.as_ptr(),
-            0,
-            null(),
-            0,
-            null(),
-        )
-    };
-    if reg != ERROR_SUCCESS {
+    if unsafe { RmRegisterResources(session_handle, ptrs.len() as u32, ptrs.as_ptr(), 0, null(), 0, null()) } != ERROR_SUCCESS {
         unsafe { RmEndSession(session_handle) };
         return Vec::new();
     }
 
-    let mut needed: u32 = 0;
-    let mut count: u32 = 0;
-    let mut reboot_reasons: u32 = 0;
-    let st = unsafe {
-        RmGetList(
-            session_handle,
-            &mut needed,
-            &mut count,
-            null_mut(),
-            &mut reboot_reasons,
-        )
-    };
-
+    let (mut needed, mut count, mut reboot) = (0u32, 0u32, 0u32);
+    let st = unsafe { RmGetList(session_handle, &mut needed, &mut count, null_mut(), &mut reboot) };
     let mut results = Vec::new();
     if st == ERROR_MORE_DATA && needed > 0 {
         let mut infos: Vec<RM_PROCESS_INFO> = vec![unsafe { zeroed() }; needed as usize];
         count = needed;
-        let st2 = unsafe {
-            RmGetList(
-                session_handle,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reboot_reasons,
-            )
-        };
-        if st2 == ERROR_SUCCESS {
+        if unsafe { RmGetList(session_handle, &mut needed, &mut count, infos.as_mut_ptr(), &mut reboot) } == ERROR_SUCCESS {
             for info in infos.iter().take(count as usize) {
-                let pid = info.Process.dwProcessId;
-                let end = info
-                    .strAppName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(info.strAppName.len());
-                let name = OsString::from_wide(&info.strAppName[..end])
-                    .to_string_lossy()
-                    .into_owned();
-                results.push((pid, name));
+                results.push((info.Process.dwProcessId, wide_cstr_to_string(&info.strAppName)));
             }
         }
     }
-
     unsafe { RmEndSession(session_handle) };
     results
 }
@@ -1130,14 +931,13 @@ fn freeze_locking_processes(paths: &[PathBuf]) -> Vec<u32> {
     // Fuse Microsoft-Windows-Kernel-File ETW issuing-PID attribution (catches fast-closing ransomware).
     let mut etw_pids = Vec::new();
     for p in paths {
-        if let Some(pid) = crate::etw::lookup_recent_file_pid(p, 10) {
-            if !candidates.contains_key(&pid) {
+        if let Some(pid) = crate::etw::lookup_recent_file_pid(p, 10)
+            && !candidates.contains_key(&pid) {
                 etw_pids.push(pid);
             }
-        }
     }
-    if !etw_pids.is_empty() {
-        if let Ok(procs) = crate::behavior::snapshot_processes() {
+    if !etw_pids.is_empty()
+        && let Ok(procs) = crate::behavior::snapshot_processes() {
             for proc_info in procs {
                 if etw_pids.contains(&proc_info.pid) {
                     candidates
@@ -1146,7 +946,6 @@ fn freeze_locking_processes(paths: &[PathBuf]) -> Vec<u32> {
                 }
             }
         }
-    }
 
     let mut frozen = Vec::new();
     for (pid, name) in candidates {

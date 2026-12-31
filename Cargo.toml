@@ -13,7 +13,6 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 flate2 = "1"
 redb = "2"
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -49,3 +48,6 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

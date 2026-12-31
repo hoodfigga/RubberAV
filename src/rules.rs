@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::exclusions::parse_sha256_hex;
 use crate::signatures::{hex_encode, ExternalPatternRule};
+use crate::util::zeroize_bytes;
+
+const MAX_RULES_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const FEED_HASHES_TABLE: TableDefinition<&[u8; 32], &str> = TableDefinition::new("feed_hashes");
 const FEED_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("feed_meta");
@@ -80,11 +83,10 @@ pub struct HashFeedDb {
 
 impl HashFeedDb {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-        }
         let db = Database::create(path).map_err(|e| e.to_string())?;
         let tx = db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -154,29 +156,7 @@ impl HashFeedDb {
             }
         }
 
-        let imported = parsed.len();
-        if imported == 0 {
-            return Ok(0);
-        }
-
-        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut tbl = tx.open_table(FEED_HASHES_TABLE).map_err(|e| e.to_string())?;
-            for (digest, label) in &parsed {
-                tbl.insert(digest, label.as_str())
-                    .map_err(|e| e.to_string())?;
-            }
-            let mut meta = tx.open_table(FEED_META_TABLE).map_err(|e| e.to_string())?;
-            let prev = meta
-                .get("generation")
-                .map_err(|e| e.to_string())?
-                .map(|g| g.value())
-                .unwrap_or(0);
-            meta.insert("generation", prev.saturating_add(1))
-                .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(imported)
+        self.insert_hashes(&parsed)
     }
 
     pub fn insert_hashes(&self, entries: &[([u8; 32], String)]) -> Result<usize, String> {
@@ -240,6 +220,17 @@ pub fn load_rules_dir(
     files.sort();
 
     for path in files {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed inspecting '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlinked rule file '{}'", path.display()));
+        }
+        if meta.len() > MAX_RULES_FILE_BYTES {
+            return Err(format!(
+                "Rule file '{}' exceeds {MAX_RULES_FILE_BYTES} byte safety cap",
+                path.display()
+            ));
+        }
         let raw = fs::read(&path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
         if let Some(ref vk) = pubkey {
             let sig_path = sig_path_for(&path);
@@ -256,7 +247,20 @@ pub fn load_rules_dir(
 }
 
 pub fn parse_rules_text(text: &str, pack: &mut LoadedRulePack) -> Result<(), String> {
-    for (lineno, raw_line) in text.lines().enumerate() {
+    let parse_score = |part: Option<&str>, ln: usize| -> Result<u32, String> {
+        part.and_then(|s| s.parse().ok())
+            .filter(|&s| (1..=100).contains(&s))
+            .ok_or_else(|| format!("Line {ln}: invalid score (1-100)"))
+    };
+    let req = |part: Option<&str>, ln: usize, what: &str| -> Result<String, String> {
+        part.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Line {ln}: missing {what}"))
+    };
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let ln = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -266,155 +270,61 @@ pub fn parse_rules_text(text: &str, pack: &mut LoadedRulePack) -> Result<(), Str
             None => (line, "Matched external rule".to_string()),
         };
         let mut parts = lhs.splitn(4, char::is_whitespace);
-        let kind = parts.next().unwrap_or("");
-        match kind {
+        match parts.next().unwrap_or("") {
             "hash" => {
-                let hex = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing SHA-256 hash", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let digest = parse_sha256_hex(hex)
-                    .map_err(|e| format!("Line {}: {e}", lineno + 1))?;
-                pack.inline_hashes
-                    .push((digest, rule_id.to_string(), detail));
+                let hex = req(parts.next(), ln, "SHA-256 hash")?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let digest = parse_sha256_hex(&hex).map_err(|e| format!("Line {ln}: {e}"))?;
+                pack.inline_hashes.push((digest, rule_id, detail));
             }
             "pattern" => {
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid pattern score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let pat = parts
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Line {}: missing pattern bytes", lineno + 1))?;
-                pack.patterns.push(ExternalPatternRule {
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                    bytes: pat.as_bytes().to_vec(),
-                });
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let pat = req(parts.next(), ln, "pattern bytes")?;
+                pack.patterns.push(ExternalPatternRule { rule_id, score, detail, bytes: pat.into_bytes() });
             }
             "hex" => {
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid hex score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let hex_str = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing hex bytes", lineno + 1))?;
-                let bytes = decode_hex_bytes(hex_str)
-                    .map_err(|e| format!("Line {}: {e}", lineno + 1))?;
-                pack.patterns.push(ExternalPatternRule {
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                    bytes,
-                });
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let hex_str = req(parts.next(), ln, "hex bytes")?;
+                let bytes = decode_hex_bytes(&hex_str).map_err(|e| format!("Line {ln}: {e}"))?;
+                pack.patterns.push(ExternalPatternRule { rule_id, score, detail, bytes });
             }
             "ip" => {
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid ip score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let ip_str = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing IPv4 address", lineno + 1))?;
-                let ip: Ipv4Addr = ip_str
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("Line {}: invalid IPv4 '{}'", lineno + 1, ip_str))?;
-                pack.ip_rules.push(ExternalIpRule {
-                    ip,
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                });
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let ip_str = req(parts.next(), ln, "IPv4 address")?;
+                let ip: Ipv4Addr = ip_str.parse().map_err(|_| format!("Line {ln}: invalid IPv4 '{ip_str}'"))?;
+                pack.ip_rules.push(ExternalIpRule { ip, rule_id, score, detail });
             }
             "domain" => {
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid domain score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let dom = parts
-                    .next()
-                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-                    .filter(|s| s.contains('.') && s.len() <= 253)
-                    .ok_or_else(|| format!("Line {}: invalid domain", lineno + 1))?;
-                pack.domain_rules.push(ExternalDomainRule {
-                    domain: dom,
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                });
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let dom = req(parts.next(), ln, "domain")?
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if !dom.contains('.') || dom.len() > 253 {
+                    return Err(format!("Line {ln}: invalid domain"));
+                }
+                pack.domain_rules.push(ExternalDomainRule { domain: dom, rule_id, score, detail });
             }
             "imphash" => {
-                let md5 = parts
-                    .next()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .ok_or_else(|| format!("Line {}: invalid 32-hex imphash", lineno + 1))?;
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid imphash score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                pack.imphash_rules.push(ExternalImphashRule {
-                    imphash: md5,
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                });
+                let md5 = req(parts.next(), ln, "imphash")?.to_ascii_lowercase();
+                if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("Line {ln}: invalid 32-hex imphash"));
+                }
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                pack.imphash_rules.push(ExternalImphashRule { imphash: md5, rule_id, score, detail });
             }
             "blocked_cert" => {
-                let hex = parts
-                    .next()
-                    .ok_or_else(|| format!("Line {}: missing cert SHA-256", lineno + 1))?;
-                let score: u32 = parts
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&s| (1..=100).contains(&s))
-                    .ok_or_else(|| format!("Line {}: invalid blocked_cert score (1-100)", lineno + 1))?;
-                let rule_id = parts
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
-                let cert_sha256 = parse_sha256_hex(hex)
-                    .map_err(|e| format!("Line {}: {e}", lineno + 1))?;
-                pack.blocked_cert_rules.push(ExternalBlockedCertRule {
-                    cert_sha256,
-                    rule_id: rule_id.to_string(),
-                    score,
-                    detail,
-                });
+                let hex = req(parts.next(), ln, "cert SHA-256")?;
+                let score = parse_score(parts.next(), ln)?;
+                let rule_id = req(parts.next(), ln, "rule_id")?;
+                let cert_sha256 = parse_sha256_hex(&hex).map_err(|e| format!("Line {ln}: {e}"))?;
+                pack.blocked_cert_rules.push(ExternalBlockedCertRule { cert_sha256, rule_id, score, detail });
             }
-            other => {
-                return Err(format!("Line {}: unknown rule directive '{other}'", lineno + 1));
-            }
+            other => return Err(format!("Line {ln}: unknown rule directive '{other}'")),
         }
     }
     Ok(())
@@ -445,12 +355,16 @@ pub fn generate_rule_keypair(out_dir: &Path) -> Result<(PathBuf, PathBuf), Strin
 /// Signs a `.rules` file with an Ed25519 private key, writing `<file>.sig`.
 pub fn sign_rules_file(rules_file: &Path, priv_key_path: &Path) -> Result<PathBuf, String> {
     let raw_key = fs::read_to_string(priv_key_path).map_err(|e| e.to_string())?;
-    let key_bytes = decode_hex_bytes(raw_key.trim())?;
+    let mut key_bytes = decode_hex_bytes(raw_key.trim())?;
     if key_bytes.len() != 32 {
+        zeroize_bytes(&mut key_bytes);
         return Err("Private key must be 32 bytes (64 hex chars)".to_string());
     }
-    let key_arr: [u8; 32] = key_bytes.try_into().unwrap();
+    let mut key_arr = [0u8; 32];
+    key_arr.copy_from_slice(&key_bytes);
+    zeroize_bytes(&mut key_bytes);
     let signing_key = SigningKey::from_bytes(&key_arr);
+    zeroize_bytes(&mut key_arr);
 
     let data = fs::read(rules_file).map_err(|e| e.to_string())?;
     let sig: Signature = signing_key.sign(&data);

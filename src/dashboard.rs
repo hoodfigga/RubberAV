@@ -6,22 +6,54 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use chacha20poly1305::aead::{AeadCore, OsRng};
-use chacha20poly1305::ChaCha20Poly1305;
+use std::time::Duration;
 
 use crate::exclusions::ExclusionStore;
-use crate::quarantine::QuarantineVault;
+use crate::quarantine::{validate_quarantine_id, QuarantineVault};
 use crate::ransomware::BackupVault;
 use crate::scanner::{ScanConfig, ScanEngine};
-use crate::signatures::hex_encode;
+use crate::util::{ct_eq, is_unc_or_device_path, now_epoch_secs, random_hex};
 use crate::verdict::{json_escape, Severity};
 
 const MAX_RECENT_EVENTS: usize = 250;
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 48 * 1024;
+
+/// Rejects DNS rebinding: only `127.0.0.1` / `localhost` (bare or with `:<port>`) are accepted.
+pub fn is_allowed_dashboard_host(host: &str, expected_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h == "localhost"
+        || h == format!("127.0.0.1:{expected_port}")
+        || h == format!("localhost:{expected_port}")
+}
+
+/// Rejects cross-origin browser requests on localhost endpoints.
+pub fn is_allowed_origin(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    expected_port: u16,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site {
+        let s = sfs.trim().to_ascii_lowercase();
+        if s == "cross-site" {
+            return false;
+        }
+    }
+    if let Some(orig) = origin {
+        let o = orig.trim().to_ascii_lowercase();
+        if o != format!("http://127.0.0.1:{expected_port}")
+            && o != format!("http://localhost:{expected_port}")
+        {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone)]
 pub struct DashboardEvent {
@@ -69,7 +101,7 @@ impl EventHub {
             title,
             detail,
         };
-        let mut q = self.events.lock().unwrap();
+        let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= MAX_RECENT_EVENTS {
             q.pop_front();
         }
@@ -77,7 +109,13 @@ impl EventHub {
     }
 
     pub fn recent_events(&self) -> Vec<DashboardEvent> {
-        self.events.lock().unwrap().iter().rev().cloned().collect()
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
     }
 }
 
@@ -91,6 +129,7 @@ pub struct DashboardContext {
     pub shared_backup: Option<Arc<BackupVault>>,
     pub hub: Arc<EventHub>,
     pub csrf_token: String,
+    pub bound_port: u16,
 }
 
 pub struct DashboardHandle {
@@ -164,8 +203,8 @@ pub fn start_dashboard_with_stores(
         .map_err(|e| format!("Failed to set non-blocking listener: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
 
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let csrf_token = hex_encode(nonce.as_slice());
+    // 256-bit cryptographically random session CSRF token.
+    let csrf_token = random_hex(32);
 
     let ctx = Arc::new(DashboardContext {
         engine,
@@ -176,18 +215,34 @@ pub fn start_dashboard_with_stores(
         shared_backup,
         hub,
         csrf_token: csrf_token.clone(),
+        bound_port: addr.port(),
     });
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop_flag);
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     let thread = thread::Builder::new()
         .name("rubber-dashboard".to_string())
         .spawn(move || {
             while !stop_srv.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        if active_clients.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                            write_http(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "application/json",
+                                r#"{"error":"too many concurrent requests"}"#,
+                            );
+                            continue;
+                        }
                         let ctx_c = Arc::clone(&ctx);
-                        let _ = thread::spawn(move || handle_client(stream, &ctx_c));
+                        let active_c = Arc::clone(&active_clients);
+                        active_c.fetch_add(1, Ordering::Relaxed);
+                        let _ = thread::spawn(move || {
+                            handle_client(stream, &ctx_c);
+                            active_c.fetch_sub(1, Ordering::Relaxed);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(50));
@@ -206,17 +261,81 @@ pub fn start_dashboard_with_stores(
     })
 }
 
+fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, String)>, &'static str> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err("431 Request Header Fields Too Large");
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(None),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return Ok(None),
+        }
+    };
+
+    let (hdr_len, sep_len) = header_end;
+    let headers_str = String::from_utf8_lossy(&buf[..hdr_len]).into_owned();
+    let content_len = headers_str
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return Err("413 Payload Too Large");
+    }
+
+    let body_start = hdr_len + sep_len;
+    let total_needed = body_start + content_len;
+    while buf.len() < total_needed {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(total_needed - buf.len());
+                buf.extend_from_slice(&tmp[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+    let body_end = total_needed.min(buf.len());
+    let body = String::from_utf8_lossy(&buf[body_start..body_end])
+        .trim()
+        .to_string();
+    Ok(Some((headers_str, body)))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    buf.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| (pos, 2))
+}
+
 fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut req_buf = vec![0u8; 32 * 1024];
-    let n = match stream.read(&mut req_buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
+    let (headers_str, body) = match read_http_request(&mut stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err(status) => {
+            write_http(&mut stream, status, "application/json", r#"{"error":"request rejected"}"#);
+            return;
+        }
     };
-    let req_str = String::from_utf8_lossy(&req_buf[..n]);
-    let mut lines = req_str.lines();
+    let mut lines = headers_str.lines();
     let Some(req_line) = lines.next() else {
         return;
     };
@@ -228,24 +347,47 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
     let path = parts[1].split('?').next().unwrap_or("/");
 
     let mut token_hdr = String::new();
-    for line in &mut lines {
-        if line.is_empty() {
-            break;
-        }
+    let mut host_hdr = String::new();
+    let mut origin_hdr: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("x-rubber-token") {
-                token_hdr = v.trim().to_string();
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("x-rubber-token") {
+                token_hdr = val.to_string();
+            } else if key.eq_ignore_ascii_case("host") {
+                host_hdr = val.to_string();
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(val.to_string());
             }
         }
     }
-    let body = req_str
-        .split_once("\r\n\r\n")
-        .or_else(|| req_str.split_once("\n\n"))
-        .map(|(_, b)| b.trim())
-        .unwrap_or("");
 
-    // Enforce per-session CSRF token on all state-changing POST endpoints.
-    if method == "POST" && token_hdr != ctx.csrf_token {
+    // Defeat DNS rebinding & missing-Host smuggling on all endpoints.
+    if !is_allowed_dashboard_host(&host_hdr, ctx.bound_port) {
+        write_http(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"disallowed Host header (DNS rebinding blocked)"}"#,
+        );
+        return;
+    }
+    if !is_allowed_origin(origin_hdr.as_deref(), sec_fetch_site.as_deref(), ctx.bound_port) {
+        write_http(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            r#"{"error":"cross-origin request blocked"}"#,
+        );
+        return;
+    }
+
+    // Enforce constant-time per-session CSRF token on all state-changing POST endpoints.
+    if method == "POST" && !ct_eq(token_hdr.as_bytes(), ctx.csrf_token.as_bytes()) {
         write_http(
             &mut stream,
             "403 Forbidden",
@@ -273,254 +415,136 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
             write_http(&mut stream, "200 OK", "application/json", &body);
         }
         ("POST", "/api/scan") => {
-            let scan_path = PathBuf::from(body);
-            if body.is_empty() || !scan_path.exists() {
-                write_http(
-                    &mut stream,
-                    "400 Bad Request",
-                    "application/json",
-                    r#"{"error":"target path does not exist"}"#,
-                );
-                return;
+            let scan_path = PathBuf::from(&body);
+            if body.is_empty() || is_unc_or_device_path(&scan_path) {
+                return write_json_err(&mut stream, "400 Bad Request", "refused empty, UNC, or device path");
+            }
+            if !scan_path.exists() {
+                return write_json_err(&mut stream, "400 Bad Request", "target path does not exist");
             }
             let mut cfg = ScanConfig::default();
-            if ctx.exclusions_path.exists() {
-                if let Ok(snap) = ExclusionStore::open(&ctx.exclusions_path).and_then(|s| s.snapshot())
-                {
-                    cfg.exclusions = snap;
-                }
+            if ctx.exclusions_path.exists()
+                && let Ok(snap) = ExclusionStore::open(&ctx.exclusions_path).and_then(|s| s.snapshot())
+            {
+                cfg.exclusions = snap;
             }
             let (verdicts, errors) = ctx.engine.scan_path(&scan_path, &cfg);
-            let threats = verdicts
-                .iter()
-                .filter(|v| v.severity == Severity::Malicious)
-                .count();
-            ctx.hub
-                .files_scanned
-                .fetch_add(verdicts.len() as u64, Ordering::Relaxed);
-            ctx.hub
-                .threats_detected
-                .fetch_add(threats as u64, Ordering::Relaxed);
+            let threats = verdicts.iter().filter(|v| v.severity == Severity::Malicious).count();
+            ctx.hub.files_scanned.fetch_add(verdicts.len() as u64, Ordering::Relaxed);
+            ctx.hub.threats_detected.fetch_add(threats as u64, Ordering::Relaxed);
             ctx.hub.push_event(
                 "scan",
                 if threats > 0 { "MALICIOUS" } else { "CLEAN" },
                 format!("On-demand scan: {}", scan_path.display()),
-                format!("{} files scanned, {} threats", verdicts.len(), threats),
+                format!("{} files scanned, {threats} threats", verdicts.len()),
             );
-
-            let mut out = String::from("{\"verdicts\":[");
-            let mut first = true;
-            for v in verdicts.iter().take(100) {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                out.push_str(&v.to_json());
-            }
-            out.push_str(&format!(
-                "],\"total\":{},\"threats\":{},\"errors\":{}}}",
-                verdicts.len(),
-                threats,
-                errors.len()
-            ));
+            let list = verdicts.iter().take(100).map(crate::verdict::Verdict::to_json).collect::<Vec<_>>().join(",");
+            let out = format!("{{\"verdicts\":[{list}],\"total\":{},\"threats\":{threats},\"errors\":{}}}", verdicts.len(), errors.len());
             write_http(&mut stream, "200 OK", "application/json", &out);
         }
         ("POST", "/api/quarantine/restore") => {
             let id = body.trim();
+            if let Err(e) = validate_quarantine_id(id) {
+                return write_json_err(&mut stream, "400 Bad Request", &e);
+            }
             let excl = ExclusionStore::open(&ctx.exclusions_path).ok();
-            let res = if let Some(ref qv) = ctx.shared_vault {
-                qv.restore(id, None, false, excl.as_ref(), true)
-            } else {
-                QuarantineVault::open(&ctx.vault_dir)
-                    .and_then(|v| v.restore(id, None, false, excl.as_ref(), true))
-            };
-            match res {
+            match with_vault(ctx, |v| v.restore(id, None, false, excl.as_ref(), true)) {
                 Ok((dest, _)) => {
-                    ctx.hub.push_event(
-                        "quarantine",
-                        "INFO",
-                        format!("Restored quarantine {id}"),
-                        dest.display().to_string(),
-                    );
-                    let resp = format!(
-                        "{{\"ok\":true,\"restored_to\":\"{}\"}}",
-                        json_escape(&dest.to_string_lossy())
-                    );
+                    ctx.hub.push_event("quarantine", "INFO", format!("Restored quarantine {id}"), dest.display().to_string());
+                    let resp = format!("{{\"ok\":true,\"restored_to\":\"{}\"}}", json_escape(&dest.to_string_lossy()));
                     write_http(&mut stream, "200 OK", "application/json", &resp);
                 }
-                Err(e) => {
-                    let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                    write_http(&mut stream, "400 Bad Request", "application/json", &resp);
-                }
+                Err(e) => write_json_err(&mut stream, "400 Bad Request", &e),
             }
         }
         ("POST", "/api/quarantine/delete") => {
             let id = body.trim();
-            let res = if let Some(ref qv) = ctx.shared_vault {
-                qv.delete(id)
-            } else {
-                QuarantineVault::open(&ctx.vault_dir).and_then(|v| v.delete(id))
-            };
-            match res {
+            if let Err(e) = validate_quarantine_id(id) {
+                return write_json_err(&mut stream, "400 Bad Request", &e);
+            }
+            match with_vault(ctx, |v| v.delete(id)) {
                 Ok(true) => {
-                    ctx.hub.push_event(
-                        "quarantine",
-                        "INFO",
-                        format!("Deleted quarantine {id}"),
-                        "Removed permanently from vault".to_string(),
-                    );
+                    ctx.hub.push_event("quarantine", "INFO", format!("Deleted quarantine {id}"), "Removed permanently from vault".into());
                     write_http(&mut stream, "200 OK", "application/json", r#"{"ok":true}"#);
                 }
-                Ok(false) => {
-                    write_http(
-                        &mut stream,
-                        "404 Not Found",
-                        "application/json",
-                        r#"{"error":"id not found"}"#,
-                    );
-                }
-                Err(e) => {
-                    let resp = format!("{{\"error\":\"{}\"}}", json_escape(&e));
-                    write_http(&mut stream, "400 Bad Request", "application/json", &resp);
-                }
+                Ok(false) => write_json_err(&mut stream, "404 Not Found", "id not found"),
+                Err(e) => write_json_err(&mut stream, "400 Bad Request", &e),
             }
         }
-        _ => {
-            write_http(
-                &mut stream,
-                "404 Not Found",
-                "application/json",
-                r#"{"error":"not found"}"#,
-            );
-        }
+        _ => write_json_err(&mut stream, "404 Not Found", "not found"),
     }
 }
 
+fn with_vault<T>(ctx: &DashboardContext, f: impl FnOnce(&QuarantineVault) -> Result<T, String>) -> Result<T, String> {
+    if let Some(ref qv) = ctx.shared_vault {
+        f(qv)
+    } else {
+        QuarantineVault::open(&ctx.vault_dir).and_then(|v| f(&v))
+    }
+}
+
+fn write_json_err(stream: &mut TcpStream, status: &str, msg: &str) {
+    let body = format!("{{\"error\":\"{}\"}}", json_escape(msg));
+    write_http(stream, status, "application/json", &body);
+}
+
 fn build_status_json(ctx: &DashboardContext) -> String {
-    let q_count = if let Some(ref qv) = ctx.shared_vault {
-        qv.list().map(|l| l.len()).unwrap_or(0)
-    } else {
-        QuarantineVault::open(&ctx.vault_dir)
-            .and_then(|v| v.list())
-            .map(|l| l.len())
-            .unwrap_or(0)
-    };
-    let e_count = if ctx.exclusions_path.exists() {
-        ExclusionStore::open(&ctx.exclusions_path)
-            .and_then(|s| s.list())
-            .map(|l| l.hashes.len() + l.paths.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let q_count = with_vault(ctx, QuarantineVault::list).map(|l| l.len()).unwrap_or(0);
+    let e_count = ctx.exclusions_path.exists()
+        .then(|| ExclusionStore::open(&ctx.exclusions_path).and_then(|s| s.list()).ok())
+        .flatten()
+        .map(|l| l.hashes.len() + l.paths.len())
+        .unwrap_or(0);
     let b_count = if let Some(ref bv) = ctx.shared_backup {
         bv.list().map(|l| l.len()).unwrap_or(0)
     } else if ctx.backup_dir.join("recovery.redb").exists() {
-        BackupVault::open(&ctx.backup_dir)
-            .and_then(|b| b.list())
-            .map(|l| l.len())
-            .unwrap_or(0)
+        BackupVault::open(&ctx.backup_dir).and_then(|b| b.list()).map(|l| l.len()).unwrap_or(0)
     } else {
         0
     };
-
-    let mut out = format!(
-        "{{\"version\":\"1.4.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{},\"exclusions_count\":{},\"backup_count\":{},\"events\":[",
+    let events = ctx.hub.recent_events().iter().take(50).map(DashboardEvent::to_json).collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"version\":\"1.4.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{q_count},\"exclusions_count\":{e_count},\"backup_count\":{b_count},\"events\":[{events}]}}",
         ctx.hub.files_scanned.load(Ordering::Relaxed),
         ctx.hub.threats_detected.load(Ordering::Relaxed),
         ctx.hub.files_quarantined.load(Ordering::Relaxed),
         ctx.hub.behavior_alerts.load(Ordering::Relaxed),
         ctx.hub.ransomware_alerts.load(Ordering::Relaxed),
         ctx.hub.files_restored.load(Ordering::Relaxed),
-        q_count,
-        e_count,
-        b_count,
-    );
-    for (i, ev) in ctx.hub.recent_events().iter().take(50).enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&ev.to_json());
-    }
-    out.push_str("]}");
-    out
+    )
 }
 
 fn build_quarantine_json(ctx: &DashboardContext) -> String {
-    let items = if let Some(ref qv) = ctx.shared_vault {
-        qv.list().unwrap_or_default()
-    } else {
-        QuarantineVault::open(&ctx.vault_dir)
-            .and_then(|v| v.list())
-            .unwrap_or_default()
-    };
-    let mut out = String::from("{\"items\":[");
-    for (i, rec) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
+    let items = with_vault(ctx, QuarantineVault::list).unwrap_or_default();
+    let rows = items
+        .iter()
+        .map(|r| format!(
             "{{\"id\":\"{}\",\"original_path\":\"{}\",\"sha256\":\"{}\",\"file_size\":{},\"quarantined_at\":{},\"score\":{},\"reason\":\"{}\"}}",
-            json_escape(&rec.id),
-            json_escape(&rec.original_path.to_string_lossy()),
-            rec.sha256_hex(),
-            rec.file_size,
-            rec.quarantined_at,
-            rec.score,
-            json_escape(&rec.reason),
-        ));
-    }
-    out.push_str("]}");
-    out
+            json_escape(&r.id), json_escape(&r.original_path.to_string_lossy()), r.sha256_hex(),
+            r.file_size, r.quarantined_at, r.score, json_escape(&r.reason),
+        ))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"items\":[{rows}]}}")
 }
 
 fn build_exclusions_json(excl_path: &Path) -> String {
-    if !excl_path.exists() {
-        return "{\"hashes\":[],\"paths\":[]}".to_string();
-    }
-    let Ok(list) = ExclusionStore::open(excl_path).and_then(|s| s.list()) else {
+    let Ok(list) = excl_path.exists().then(|| ExclusionStore::open(excl_path).and_then(|s| s.list())).transpose().ok().flatten().ok_or(()) else {
         return "{\"hashes\":[],\"paths\":[]}".to_string();
     };
-    let mut out = String::from("{\"hashes\":[");
-    for (i, (h, n)) in list.hashes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"value\":\"{}\",\"note\":\"{}\"}}",
-            json_escape(h),
-            json_escape(n)
-        ));
-    }
-    out.push_str("],\"paths\":[");
-    for (i, (p, n)) in list.paths.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"value\":\"{}\",\"note\":\"{}\"}}",
-            json_escape(p),
-            json_escape(n)
-        ));
-    }
-    out.push_str("]}");
-    out
+    let pair_json = |items: &[(String, String)]| {
+        items.iter().map(|(v, n)| format!("{{\"value\":\"{}\",\"note\":\"{}\"}}", json_escape(v), json_escape(n))).collect::<Vec<_>>().join(",")
+    };
+    format!("{{\"hashes\":[{}],\"paths\":[{}]}}", pair_json(&list.hashes), pair_json(&list.paths))
 }
 
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body.as_bytes());
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 const DASHBOARD_HTML: &str = r#"<!doctype html>
@@ -613,7 +637,7 @@ async function refresh() {
     const q = await (await fetch('/api/quarantine')).json();
     const qRows = (q.items || []).map(it =>
       `<tr><td><code>${esc(it.id)}</code></td><td>${esc(it.original_path)}</td><td>${it.score}/100</td><td>${esc(it.reason)}</td>
-       <td><button class="sec" onclick="restoreItem('${esc(it.id)}')">Restore</button> <button class="danger" onclick="deleteItem('${esc(it.id)}')">Delete</button></td></tr>`
+       <td><button class="sec" data-act="restore" data-id="${esc(it.id)}">Restore</button> <button class="danger" data-act="delete" data-id="${esc(it.id)}">Delete</button></td></tr>`
     ).join('') || '<tr><td colspan="5" style="color:var(--muted)">Vault is empty.</td></tr>';
     document.getElementById('quarBody').innerHTML = qRows;
   } catch (e) {
@@ -646,6 +670,13 @@ async function deleteItem(id) {
   await fetch('/api/quarantine/delete', { method:'POST', headers:{'X-Rubber-Token':TOKEN}, body:id });
   refresh();
 }
+
+document.getElementById('quarBody').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-act]');
+  if (!btn) return;
+  if (btn.dataset.act === 'restore') restoreItem(btn.dataset.id);
+  else if (btn.dataset.act === 'delete') deleteItem(btn.dataset.id);
+});
 
 refresh();
 setInterval(refresh, 2000);

@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::trust::TrustStatus;
+use crate::util::{findings_to_json, score_findings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -35,18 +36,32 @@ impl fmt::Display for Severity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Category {
-    Signature,
-    PeHeuristic,
-    ScriptHeuristic,
-    FileSpoof,
-    ArchiveGuard,
-    TrustCheck,
-    Behavior,
-    MemoryHeuristic,
+    Signature = 1,
+    PeHeuristic = 2,
+    ScriptHeuristic = 3,
+    FileSpoof = 4,
+    ArchiveGuard = 5,
+    TrustCheck = 6,
+    Behavior = 7,
+    MemoryHeuristic = 8,
 }
 
 impl Category {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            2 => Self::PeHeuristic,
+            3 => Self::ScriptHeuristic,
+            4 => Self::FileSpoof,
+            5 => Self::ArchiveGuard,
+            6 => Self::TrustCheck,
+            7 => Self::Behavior,
+            8 => Self::MemoryHeuristic,
+            _ => Self::Signature,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Category::Signature => "signature",
@@ -62,19 +77,34 @@ impl Category {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum FileKind {
-    Pe,
-    Script,
-    Zip,
-    Gzip,
-    Document,
-    Lnk,
-    Pdf,
-    Html,
-    Other,
+    Other = 0,
+    Pe = 1,
+    Script = 2,
+    Zip = 3,
+    Gzip = 4,
+    Document = 5,
+    Lnk = 6,
+    Pdf = 7,
+    Html = 8,
 }
 
 impl FileKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Pe,
+            2 => Self::Script,
+            3 => Self::Zip,
+            4 => Self::Gzip,
+            5 => Self::Document,
+            6 => Self::Lnk,
+            7 => Self::Pdf,
+            8 => Self::Html,
+            _ => Self::Other,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             FileKind::Pe => "PE",
@@ -190,10 +220,7 @@ impl Verdict {
         findings: Vec<Finding>,
         elapsed_us: u64,
     ) -> Self {
-        let total: u32 = findings
-            .iter()
-            .fold(0u32, |acc, f| acc.saturating_add(f.score))
-            .min(100);
+        let total = score_findings(&findings);
         let severity = Severity::from_score(total);
         Self {
             path,
@@ -211,10 +238,8 @@ impl Verdict {
     }
 
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(300);
-        out.push('{');
-        out.push_str(&format!(
-            "\"path\":\"{}\",\"file_size\":{},\"sha256\":\"{}\",\"file_kind\":\"{}\",\"trust\":\"{}\",\"from_cache\":{},\"excluded\":{},\"score\":{},\"severity\":\"{}\",\"elapsed_us\":{},\"findings\":[",
+        format!(
+            "{{\"path\":\"{}\",\"file_size\":{},\"sha256\":\"{}\",\"file_kind\":\"{}\",\"trust\":\"{}\",\"from_cache\":{},\"excluded\":{},\"score\":{},\"severity\":\"{}\",\"elapsed_us\":{},\"findings\":{}}}",
             json_escape(&self.path.to_string_lossy()),
             self.file_size,
             self.sha256,
@@ -225,25 +250,8 @@ impl Verdict {
             self.score,
             self.severity.as_str(),
             self.elapsed_us,
-        ));
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
-                json_escape(&f.rule_id),
-                f.category.as_str(),
-                f.score,
-                f.mitre
-                    .as_deref()
-                    .map(|m| format!("\"{}\"", json_escape(m)))
-                    .unwrap_or_else(|| "null".to_string()),
-                json_escape(&f.detail),
-            ));
-        }
-        out.push_str("]}");
-        out
+            findings_to_json(&self.findings, true),
+        )
     }
 }
 

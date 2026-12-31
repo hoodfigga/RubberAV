@@ -8,6 +8,7 @@ use std::path::Path;
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::signatures::hex_encode;
+use crate::util::{is_unc_or_device_path, path_matches_prefix};
 
 const HASH_EXCLUSIONS: TableDefinition<&[u8; 32], &str> = TableDefinition::new("hash_exclusions");
 const PATH_EXCLUSIONS: TableDefinition<&str, &str> = TableDefinition::new("path_exclusions");
@@ -49,11 +50,10 @@ pub struct ExclusionStore {
 
 impl ExclusionStore {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-        }
         let db = Database::create(path).map_err(|e| e.to_string())?;
         let tx = db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -84,8 +84,7 @@ impl ExclusionStore {
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         let removed = {
             let mut tbl = tx.open_table(HASH_EXCLUSIONS).map_err(|e| e.to_string())?;
-            let was = tbl.remove(sha256).map_err(|e| e.to_string())?.is_some();
-            was
+            tbl.remove(sha256).map_err(|e| e.to_string())?.is_some()
         };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
@@ -107,8 +106,7 @@ impl ExclusionStore {
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         let removed = {
             let mut tbl = tx.open_table(PATH_EXCLUSIONS).map_err(|e| e.to_string())?;
-            let was = tbl.remove(norm.as_str()).map_err(|e| e.to_string())?.is_some();
-            was
+            tbl.remove(norm.as_str()).map_err(|e| e.to_string())?.is_some()
         };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
@@ -192,6 +190,13 @@ fn validate_and_normalize_exclusion_path(path: &Path) -> Result<String, String> 
     if trimmed.contains('*') || trimmed.contains('?') {
         return Err("Wildcard exclusions ('*', '?') are rejected for safety; exclude a specific path or SHA-256".to_string());
     }
+    if is_unc_or_device_path(path) || trimmed.starts_with(r"\\?\") {
+        return Err("UNC, device, and extended-prefix paths are rejected in exclusions".to_string());
+    }
+    let raw_after_drive = trimmed.get(2..).unwrap_or(trimmed);
+    if raw_after_drive.contains(':') {
+        return Err("Alternate data streams (':') are not allowed in exclusion paths".to_string());
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -200,7 +205,7 @@ fn validate_and_normalize_exclusion_path(path: &Path) -> Result<String, String> 
             .join(path)
     };
     let norm = normalize_path_str(&abs.to_string_lossy());
-    if norm.contains("..\\") || norm.ends_with("\\..") {
+    if norm.split('\\').any(|seg| seg == "..") {
         return Err("Parent traversal ('..') is not allowed in exclusion paths".to_string());
     }
 
@@ -228,13 +233,4 @@ pub fn normalize_path_str(s: &str) -> String {
         .unwrap_or(&replaced)
         .trim_end_matches('\\');
     stripped.to_ascii_lowercase()
-}
-
-fn path_matches_prefix(norm_path: &str, norm_prefix: &str) -> bool {
-    if norm_path == norm_prefix {
-        return true;
-    }
-    norm_path.len() > norm_prefix.len()
-        && norm_path.starts_with(norm_prefix)
-        && norm_path.as_bytes()[norm_prefix.len()] == b'\\'
 }

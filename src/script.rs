@@ -74,21 +74,46 @@ pub fn analyze_file_spoofing(path: &Path, is_pe_magic: bool, out: &mut Vec<Findi
     }
 
     // 3. PE binary disguised under a document/media extension (e.g. MZ/PE named invoice.pdf).
-    if is_pe_magic {
-        if let Some(ext) = ext_lower(path) {
-            if DOCUMENT_OR_MEDIA_EXTS.contains(&ext.as_str()) {
-                out.push(Finding::new(
-                    "SPOOF.PE_AS_DOCUMENT",
-                    Category::FileSpoof,
-                    60,
-                    format!("Windows PE executable masquerading with '.{ext}' extension"),
-                ));
-            }
-        }
+    if is_pe_magic
+        && let Some(ext) = ext_lower(path)
+        && DOCUMENT_OR_MEDIA_EXTS.contains(&ext.as_str())
+    {
+        out.push(Finding::new(
+            "SPOOF.PE_AS_DOCUMENT",
+            Category::FileSpoof,
+            60,
+            format!("Windows PE executable masquerading with '.{ext}' extension"),
+        ));
     }
 }
 
-/// Analyzes script files (and textual payloads) including inline Base64 PowerShell decoding.
+/// Strips PowerShell backtick (`` ` ``) and cmd caret (`^`) escape obfuscation before rule matching.
+fn deobfuscate_script_text(text: &str) -> (String, usize, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut backticks = 0usize;
+    let mut carets = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            backticks += 1;
+            if let Some(&next) = chars.peek()
+                && !matches!(next, '\r' | '\n')
+            {
+                continue;
+            }
+        } else if ch == '^' {
+            carets += 1;
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    (out, backticks, carets)
+}
+
+/// Analyzes script files (and textual payloads) including backtick/caret deobfuscation and inline Base64 decoding.
 pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> bool {
     if is_non_exec_source_extension(path) {
         return false;
@@ -102,13 +127,15 @@ pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) 
     // Cap text decoding at 1 MiB for speed & memory safety.
     let slice = &data[..data.len().min(1024 * 1024)];
     let text = String::from_utf8_lossy(slice);
-    let lower = text.to_ascii_lowercase();
+    let (deobf, raw_backticks, raw_carets) = deobfuscate_script_text(&text);
+    let lower = deobf.to_ascii_lowercase();
 
     // If not a script extension, require at least one script-host token before running heuristics.
     if !by_ext {
         let has_script_marker = [
             "powershell",
             "invoke-expression",
+            "invoke-restmethod",
             "wscript.shell",
             "mshta",
             "vssadmin",
@@ -123,13 +150,14 @@ pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) 
         }
     }
 
-    score_script_text(&lower, "", out);
+    score_script_text(&lower, "", raw_backticks, raw_carets, out);
 
     // Extract & decode Base64 blobs (handles both PowerShell UTF-16LE `-enc` and UTF-8 blobs).
-    for decoded in extract_decoded_base64(&text) {
-        let dec_lower = decoded.to_ascii_lowercase();
+    for decoded in extract_decoded_base64(&deobf) {
+        let (dec_deobf, db, dc) = deobfuscate_script_text(&decoded);
+        let dec_lower = dec_deobf.to_ascii_lowercase();
         let before = out.len();
-        score_script_text(&dec_lower, "[decoded-b64] ", out);
+        score_script_text(&dec_lower, "[decoded-b64] ", db, dc, out);
         if out.len() > before {
             out.push(Finding::new(
                 "SCRIPT.OBFUSCATED_BASE64_PAYLOAD",
@@ -144,7 +172,13 @@ pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) 
     true
 }
 
-fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
+fn score_script_text(
+    lower: &str,
+    prefix: &str,
+    backticks: usize,
+    carets: usize,
+    out: &mut Vec<Finding>,
+) {
     // 1. Ransomware / shadow-copy & recovery destruction.
     let destroys_recovery = (lower.contains("vssadmin") && lower.contains("delete") && lower.contains("shadow"))
         || (lower.contains("shadowcopy") && lower.contains("delete"))
@@ -162,7 +196,7 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         );
     }
 
-    // 2. Download-and-execute cradle.
+    // 2. Download-and-execute cradle (includes ClickFix `irm ... | iex` and `Invoke-RestMethod`).
     let has_exec = lower.contains("iex")
         || lower.contains("invoke-expression")
         || lower.contains("start-process")
@@ -172,6 +206,8 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         || lower.contains("downloadfile")
         || lower.contains("net.webclient")
         || lower.contains("invoke-webrequest")
+        || lower.contains("invoke-restmethod")
+        || (lower.contains("irm ") && (lower.contains("http://") || lower.contains("https://")))
         || lower.contains("bitsadmin")
         || (lower.contains("certutil") && lower.contains("urlcache"))
         || (lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")));
@@ -185,13 +221,15 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
             )
             .with_mitre("T1059.001"),
         );
-    } else if lower.contains("certutil") && lower.contains("urlcache") {
+    } else if lower.contains("certutil")
+        && (lower.contains("urlcache") || lower.contains("-decode") || lower.contains("/decode"))
+    {
         out.push(
             Finding::new(
                 "SCRIPT.LOLBIN_CERTUTIL",
                 Category::ScriptHeuristic,
                 45,
-                format!("{prefix}Uses certutil -urlcache LOLBin download technique"),
+                format!("{prefix}Uses certutil -urlcache / -decode LOLBin staging technique"),
             )
             .with_mitre("T1105"),
         );
@@ -223,10 +261,13 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         );
     }
 
-    // 4. Hidden / bypassed PowerShell invocation flags stacked together.
+    // 4. Hidden / bypassed PowerShell invocation flags stacked together (including `-e ` / `-ec `).
     let ps_evasion_flags = [
         "-enc",
         "-encodedcommand",
+        " -ec ",
+        " -en ",
+        " -e ",
         "-w hidden",
         "-windowstyle hidden",
         "-ep bypass",
@@ -259,15 +300,19 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         ));
     }
 
-    // 6. Heavy character-code or backtick obfuscation.
-    let backticks = lower.bytes().filter(|&b| b == b'`').count();
-    if backticks >= 12 {
-        out.push(Finding::new(
-            "SCRIPT.BACKTICK_OBFUSCATION",
-            Category::ScriptHeuristic,
-            25,
-            format!("{prefix}Heavy PowerShell backtick obfuscation ({backticks} backticks)"),
-        ));
+    // 6. Heavy backtick or cmd caret obfuscation.
+    if backticks >= 10 || carets >= 10 {
+        out.push(
+            Finding::new(
+                "SCRIPT.BACKTICK_OBFUSCATION",
+                Category::ScriptHeuristic,
+                25,
+                format!(
+                    "{prefix}Heavy shell escape obfuscation ({backticks} backticks, {carets} carets)"
+                ),
+            )
+            .with_mitre("T1027.010"),
+        );
     }
 }
 
@@ -301,12 +346,12 @@ pub(crate) fn extract_decoded_base64(text: &str) -> Vec<String> {
                 i += 1;
             }
             let len = i - start;
-            if (24..=16384).contains(&len) && len % 4 == 0 {
-                if let Some(raw) = decode_base64(&bytes[start..i]) {
-                    if let Some(decoded_str) = bytes_to_readable_script(&raw) {
-                        results.push(decoded_str);
-                    }
-                }
+            if (24..=16384).contains(&len)
+                && len % 4 == 0
+                && let Some(raw) = decode_base64(&bytes[start..i])
+                && let Some(decoded_str) = bytes_to_readable_script(&raw)
+            {
+                results.push(decoded_str);
             }
         } else {
             i += 1;
@@ -324,7 +369,7 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity((input.len() / 4) * 3);
-    for chunk in input.chunks_exact(4) {
+    for chunk in input.as_chunks::<4>().0 {
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -360,8 +405,10 @@ fn bytes_to_readable_script(raw: &[u8]) -> Option<String> {
         let zeros = raw.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
         if zeros * 4 >= raw.len() {
             let u16s: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             let s = String::from_utf16_lossy(&u16s);
             if s.chars().filter(|c| c.is_ascii_graphic() || c.is_whitespace()).count() * 10

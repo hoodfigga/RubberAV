@@ -1,10 +1,10 @@
 //! Step 1: Benign synthetic threat fixture generator for safe, repeatable AV testing.
 //! None of these artifacts contain real malware or executable shellcode.
 
-use std::io::{Cursor, Write};
+use std::io::Write;
 
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INIT_DATA: u32 = 0x0000_0040;
@@ -118,7 +118,7 @@ pub fn build_clean_pe64() -> Vec<u8> {
 }
 
 pub fn build_packed_rwx_pe64() -> Vec<u8> {
-    let packed = deterministic_high_entropy_bytes(16 * 1024, 0xC0FFEE_1234_5678);
+    let packed = deterministic_high_entropy_bytes(16 * 1024, 0x00C0_FFEE_1234_5678);
     build_synthetic_pe64(
         "UPX1",
         IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE,
@@ -149,27 +149,73 @@ pub fn build_injection_pe64() -> Vec<u8> {
 }
 
 pub fn build_zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ZipWriter::new(cursor);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
     for (name, data) in entries {
-        writer.start_file(*name, opts).expect("zip start_file");
-        writer.write_all(data).expect("zip write_all");
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("deflate write");
+        let comp = enc.finish().expect("deflate finish");
+
+        let lfh_off = out.len() as u32;
+        let nb = name.as_bytes();
+        // Local File Header (`PK\x03\x04`)
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes());  // flags
+        out.extend_from_slice(&8u16.to_le_bytes());  // method = deflate
+        out.extend_from_slice(&0u32.to_le_bytes());  // mtime/mdate
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&comp);
+
+        // Central Directory Header (`PK\x01\x02`)
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes());  // flags
+        central.extend_from_slice(&8u16.to_le_bytes());  // method = deflate
+        central.extend_from_slice(&0u32.to_le_bytes());  // mtime/mdate
+        central.extend_from_slice(&crc32.to_le_bytes());
+        central.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());  // extra len
+        central.extend_from_slice(&0u16.to_le_bytes());  // comment len
+        central.extend_from_slice(&0u16.to_le_bytes());  // disk start
+        central.extend_from_slice(&0u16.to_le_bytes());  // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes());  // external attrs
+        central.extend_from_slice(&lfh_off.to_le_bytes());
+        central.extend_from_slice(nb);
     }
-    writer.finish().expect("zip finish").into_inner()
+
+    let cd_off = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of Central Directory (`PK\x05\x06`)
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 /// Builds a tiny (~40 KiB) synthetic zip bomb expanding to 40 MiB of zeroes (> 900x ratio).
 pub fn build_synthetic_zip_bomb() -> Vec<u8> {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ZipWriter::new(cursor);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    writer.start_file("bomb.bin", opts).expect("start bomb");
-    let zeros = vec![0u8; 1024 * 1024];
-    for _ in 0..40 {
-        writer.write_all(&zeros).expect("write bomb chunk");
-    }
-    writer.finish().expect("finish bomb").into_inner()
+    let zeros = vec![0u8; 40 * 1024 * 1024];
+    build_zip_with_entries(&[("bomb.bin", &zeros)])
 }
 
 /// Encodes a command as PowerShell UTF-16LE Base64 (matching `powershell -EncodedCommand`).

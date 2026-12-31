@@ -11,7 +11,13 @@ use std::thread::{self, JoinHandle};
 use crate::behavior::{evaluate_persistence_entry, snapshot_processes, BehaviorAlert, PersistenceEntry};
 use crate::network::evaluate_domain;
 use crate::script::analyze_script_content;
+use crate::util::{now_epoch_secs, score_findings, to_wide_str};
 use crate::verdict::{Category, Finding, Severity};
+
+#[cfg(windows)]
+type EtwCallbackSlot = Mutex<Option<Arc<dyn Fn(BehaviorAlert) + Send + Sync>>>;
+#[cfg(windows)]
+static ETW_CB: OnceLock<EtwCallbackSlot> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct ScheduledTaskAudit {
@@ -92,8 +98,8 @@ pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
             let p = ent.path();
             if ft.is_dir() {
                 stack.push(p);
-            } else if ft.is_file() {
-                if let Ok(raw) = fs::read(&p) {
+            } else if ft.is_file()
+                && let Ok(raw) = fs::read(&p) {
                     let xml = decode_task_xml_bytes(&raw);
                     let actions = parse_scheduled_task_xml(&xml);
                     if !actions.is_empty() {
@@ -115,7 +121,6 @@ pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
                         }
                     }
                 }
-            }
         }
     }
 
@@ -129,7 +134,7 @@ pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
 fn decode_task_xml_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&u16s)
@@ -147,12 +152,9 @@ pub fn record_recent_file_pid(path_or_name: &str, pid: u32) {
         return;
     }
     let key = path_or_name.to_ascii_lowercase();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = now_epoch_secs();
     let map = FILE_PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() > 4096 {
         guard.retain(|_, &mut (_, ts)| now.saturating_sub(ts) <= 30);
     }
@@ -161,25 +163,19 @@ pub fn record_recent_file_pid(path_or_name: &str, pid: u32) {
 
 /// Looks up the most recent issuing PID recorded for `path` (exact or basename match within `max_age_secs`).
 pub fn lookup_recent_file_pid(path: &Path, max_age_secs: u64) -> Option<u32> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = now_epoch_secs();
     let map = FILE_PID_CACHE.get()?;
-    let guard = map.lock().unwrap();
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let full = path.to_string_lossy().to_ascii_lowercase();
-    if let Some(&(pid, ts)) = guard.get(&full) {
-        if now.saturating_sub(ts) <= max_age_secs {
+    if let Some(&(pid, ts)) = guard.get(&full)
+        && now.saturating_sub(ts) <= max_age_secs {
             return Some(pid);
         }
-    }
-    if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
-        if let Some(&(pid, ts)) = guard.get(&name) {
-            if now.saturating_sub(ts) <= max_age_secs {
+    if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+        && let Some(&(pid, ts)) = guard.get(&name)
+            && now.saturating_sub(ts) <= max_age_secs {
                 return Some(pid);
             }
-        }
-    }
     None
 }
 
@@ -203,10 +199,7 @@ pub fn evaluate_lsass_open_event(
     if !dangerous {
         return None;
     }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let ts = now_epoch_secs();
     Some(BehaviorAlert {
         timestamp: ts,
         source: "etw_kernel_audit",
@@ -230,6 +223,27 @@ pub fn evaluate_lsass_open_event(
     })
 }
 
+fn make_etw_alert(
+    source: &'static str,
+    pid: u32,
+    subject: String,
+    detail_line: String,
+    finding: Finding,
+) -> BehaviorAlert {
+    let score = finding.score.min(100);
+    BehaviorAlert {
+        timestamp: now_epoch_secs(),
+        source,
+        pid: Some(pid),
+        subject,
+        detail_line,
+        score,
+        severity: Severity::from_score(score),
+        findings: vec![finding],
+        terminated: false,
+    }
+}
+
 /// Evaluates normalized driverless ETW events (WMI persistence 5861, BITS 3/16403,
 /// in-memory .NET assembly load 151, DNS-Client 3008/3020, or PowerShell ScriptBlock 4104).
 pub fn evaluate_etw_event(
@@ -239,109 +253,76 @@ pub fn evaluate_etw_event(
     text_payload: &str,
 ) -> Option<BehaviorAlert> {
     let lower = text_payload.to_ascii_lowercase();
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let preview: String = text_payload.chars().take(180).collect();
 
     match (provider, event_id) {
         ("powershell", 4104 | 4103) => evaluate_powershell_scriptblock(pid, text_payload),
         ("wmi", 5861) => {
-            let has_consumer = lower.contains("commandlineeventconsumer")
-                || lower.contains("activescripteventconsumer")
-                || lower.contains("powershell")
-                || lower.contains("mshta");
+            let has_consumer = ["commandlineeventconsumer", "activescripteventconsumer", "powershell", "mshta"]
+                .iter()
+                .any(|k| lower.contains(k));
             let score = if has_consumer { 85 } else { 55 };
-            Some(BehaviorAlert {
-                timestamp: ts,
-                source: "etw_wmi",
-                pid: Some(pid),
-                subject: format!("WMI EventSubscription Persistence (pid={pid})"),
-                detail_line: preview,
-                score,
-                severity: Severity::from_score(score),
-                findings: vec![Finding::new(
+            Some(make_etw_alert(
+                "etw_wmi",
+                pid,
+                format!("WMI EventSubscription Persistence (pid={pid})"),
+                preview,
+                Finding::new(
                     "ETW.WMI_PERMANENT_SUBSCRIPTION",
                     Category::Behavior,
                     score,
                     "WMI permanent FilterToConsumerBinding created (fileless persistence)",
                 )
-                .with_mitre("T1546.003")],
-                terminated: false,
-            })
+                .with_mitre("T1546.003"),
+            ))
         }
         ("bits", 3 | 16403) => {
-            let risky = lower.contains(".exe")
-                || lower.contains(".dll")
-                || lower.contains(".ps1")
-                || lower.contains(".hta")
-                || lower.contains("\\temp\\")
-                || lower.contains("\\users\\public\\");
-            if !risky {
-                return None;
-            }
-            Some(BehaviorAlert {
-                timestamp: ts,
-                source: "etw_bits",
-                pid: Some(pid),
-                subject: format!("Suspicious BITS Transfer Job (pid={pid})"),
-                detail_line: preview,
-                score: 65,
-                severity: Severity::Suspicious,
-                findings: vec![Finding::new(
-                    "ETW.BITS_EXECUTABLE_TRANSFER",
-                    Category::Behavior,
-                    65,
-                    "BITS client queued executable/script payload into high-risk directory",
+            let risky = [".exe", ".dll", ".ps1", ".hta", "\\temp\\", "\\users\\public\\"]
+                .iter()
+                .any(|k| lower.contains(k));
+            risky.then(|| {
+                make_etw_alert(
+                    "etw_bits",
+                    pid,
+                    format!("Suspicious BITS Transfer Job (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.BITS_EXECUTABLE_TRANSFER",
+                        Category::Behavior,
+                        65,
+                        "BITS client queued executable/script payload into high-risk directory",
+                    )
+                    .with_mitre("T1197"),
                 )
-                .with_mitre("T1197")],
-                terminated: false,
             })
         }
         ("dotnet", 151) => {
-            // In-memory .NET Assembly.Load(byte[]) often has empty path or known offensive assembly names.
-            let suspicious_asm = [
-                "rubeus",
-                "seatbelt",
-                "sharphound",
-                "sharpkatz",
-                "safetykatz",
-                "mimikatz",
-                "donut",
-                "covenant",
-            ]
-            .iter()
-            .any(|k| lower.contains(k));
-            if !suspicious_asm {
-                return None;
-            }
-            Some(BehaviorAlert {
-                timestamp: ts,
-                source: "etw_dotnet",
-                pid: Some(pid),
-                subject: format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"),
-                detail_line: preview,
-                score: 85,
-                severity: Severity::Malicious,
-                findings: vec![Finding::new(
-                    "ETW.DOTNET_OFFENSIVE_ASSEMBLY",
-                    Category::Behavior,
-                    85,
-                    "Known offensive C# assembly loaded into .NET runtime",
+            let hit = ["rubeus", "seatbelt", "sharphound", "sharpkatz", "safetykatz", "mimikatz", "donut", "covenant"]
+                .iter()
+                .any(|k| lower.contains(k));
+            hit.then(|| {
+                make_etw_alert(
+                    "etw_dotnet",
+                    pid,
+                    format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.DOTNET_OFFENSIVE_ASSEMBLY",
+                        Category::Behavior,
+                        85,
+                        "Known offensive C# assembly loaded into .NET runtime",
+                    )
+                    .with_mitre("T1620"),
                 )
-                .with_mitre("T1620")],
-                terminated: false,
             })
         }
         ("dns_client", 3008 | 3020) => {
-            // Extract first domain-like token from DNS-Client ETW query record and run DGA scoring.
             let candidate = text_payload
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
                 .find(|tok| tok.contains('.') && tok.len() >= 6 && tok.len() <= 253)?;
             let dom_alert = evaluate_domain(candidate, &[])?;
             Some(BehaviorAlert {
-                timestamp: ts,
+                timestamp: now_epoch_secs(),
                 source: "etw_dns",
                 pid: Some(pid),
                 subject: format!("Suspicious DNS Query '{}' (pid={pid})", dom_alert.domain),
@@ -363,18 +344,12 @@ pub fn evaluate_powershell_scriptblock(pid: u32, script_text: &str) -> Option<Be
     if findings.is_empty() {
         return None;
     }
-    let score: u32 = findings
-        .iter()
-        .fold(0u32, |acc, f| acc.saturating_add(f.score))
-        .min(100);
+    let score = score_findings(&findings);
     let severity = Severity::from_score(score);
     let preview: String = script_text.chars().take(180).collect();
 
     Some(BehaviorAlert {
-        timestamp: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
+        timestamp: now_epoch_secs(),
         source: "etw_powershell",
         pid: Some(pid),
         subject: format!("PowerShell ScriptBlock (pid={pid})"),
@@ -405,6 +380,9 @@ impl EtwSensorHandle {
         self.stop_flag.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
+            if let Some(slot) = ETW_CB.get() {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             stop_etw_session(&self.session_name, self.trace_handle);
             self.trace_handle = 0;
         }
@@ -430,7 +408,6 @@ where
 {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use std::sync::OnceLock;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -441,79 +418,31 @@ where
     };
 
     const SESSION_NAME: &str = "RubberAV_ETW_Realtime";
-    // Microsoft-Windows-PowerShell {A0C1853B-5C40-4B15-8766-3CF1C58F985A}
-    const PS_GUID: GUID = GUID {
-        data1: 0xA0C1853B,
-        data2: 0x5C40,
-        data3: 0x4B15,
-        data4: [0x87, 0x66, 0x3C, 0xF1, 0xC5, 0x8F, 0x98, 0x5A],
-    };
-    // Microsoft-Windows-Kernel-Process {22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}
-    const KERNEL_PROC_GUID: GUID = GUID {
-        data1: 0x22FB2CD6,
-        data2: 0x0E7B,
-        data3: 0x422B,
-        data4: [0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16],
-    };
-    // Microsoft-Windows-WMI-Activity {1418EF04-B0B4-4623-BF7E-D74AB47BBDAA}
-    const WMI_GUID: GUID = GUID {
-        data1: 0x1418EF04,
-        data2: 0xB0B4,
-        data3: 0x4623,
-        data4: [0xBF, 0x7E, 0xD7, 0x4A, 0xB4, 0x7B, 0xBD, 0xAA],
-    };
-    // Microsoft-Windows-Bits-Client {EF1CC15B-46C1-414E-BB95-E76B077BD51E}
-    const BITS_GUID: GUID = GUID {
-        data1: 0xEF1CC15B,
-        data2: 0x46C1,
-        data3: 0x414E,
-        data4: [0xBB, 0x95, 0xE7, 0x6B, 0x07, 0x7B, 0xD5, 0x1E],
-    };
-    // Microsoft-Windows-DotNETRuntime {E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4}
-    const DOTNET_GUID: GUID = GUID {
-        data1: 0xE13C0D23,
-        data2: 0xCCBC,
-        data3: 0x4E12,
-        data4: [0x93, 0x1B, 0xD9, 0xCC, 0x2E, 0xEE, 0x27, 0xE4],
-    };
-    // Microsoft-Windows-Kernel-File {EDD08927-9CC4-4E65-B970-C2560FB5C289}
-    const KERNEL_FILE_GUID: GUID = GUID {
-        data1: 0xEDD08927,
-        data2: 0x9CC4,
-        data3: 0x4E65,
-        data4: [0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89],
-    };
-    // Microsoft-Windows-Kernel-Audit-API-Calls {E02A841C-75A3-4FA7-AFC8-AE09CF9B7F23}
-    const KERNEL_AUDIT_GUID: GUID = GUID {
-        data1: 0xE02A841C,
-        data2: 0x75A3,
-        data3: 0x4FA7,
-        data4: [0xAF, 0xC8, 0xAE, 0x09, 0xCF, 0x9B, 0x7F, 0x23],
-    };
-    // Microsoft-Windows-DNS-Client {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
-    const DNS_CLIENT_GUID: GUID = GUID {
-        data1: 0x1C95126E,
-        data2: 0x7EEA,
-        data3: 0x49A9,
-        data4: [0xA3, 0xFE, 0xA3, 0x78, 0xB0, 0x3D, 0xDB, 0x4D],
-    };
+    // Driverless ETW provider GUIDs: PowerShell, Kernel-Process, WMI, BITS, .NET, Kernel-File, Kernel-Audit, DNS-Client.
+    const PROVIDERS: &[(GUID, u64)] = &[
+        (GUID::from_u128(0xA0C1853B_5C40_4B15_8766_3CF1C58F985A), 0x0000_0000_0000_0001),
+        (GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716), 0x50),
+        (GUID::from_u128(0x1418EF04_B0B4_4623_BF7E_D74AB47BBDAA), u64::MAX),
+        (GUID::from_u128(0xEF1CC15B_46C1_414E_BB95_E76B077BD51E), u64::MAX),
+        (GUID::from_u128(0xE13C0D23_CCBC_4E12_931B_D9CC2EEE27E4), 0x0000_0000_0000_0008),
+        (GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289), 0x0000_0000_0000_0A90),
+        (GUID::from_u128(0xE02A841C_75A3_4FA7_AFC8_AE09CF9B7F23), u64::MAX),
+        (GUID::from_u128(0x1C95126E_7EEA_49A9_A3FE_A378B03DDB4D), u64::MAX),
+    ];
 
     static LSASS_PID: AtomicU32 = AtomicU32::new(0);
-    if let Ok(procs) = snapshot_processes() {
-        if let Some(lsass) = procs
+    if let Ok(procs) = snapshot_processes()
+        && let Some(lsass) = procs
             .iter()
             .find(|p| p.exe_name.eq_ignore_ascii_case("lsass.exe"))
         {
             LSASS_PID.store(lsass.pid, Ordering::Relaxed);
         }
-    }
 
-    static ETW_CB: OnceLock<std::sync::Mutex<Option<Arc<dyn Fn(BehaviorAlert) + Send + Sync>>>> =
-        OnceLock::new();
-    let cb_slot = ETW_CB.get_or_init(|| std::sync::Mutex::new(None));
-    *cb_slot.lock().unwrap() = Some(Arc::new(on_alert));
+    let cb_slot = ETW_CB.get_or_init(|| Mutex::new(None));
+    *cb_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(on_alert));
 
-    let name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w = to_wide_str(SESSION_NAME);
     let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 64;
     let mut prop_buf = vec![0u8; prop_size];
 
@@ -537,17 +466,7 @@ where
         return Err(format!("StartTraceW failed (Win32 error {st})"));
     }
 
-    // Enable driverless ETW providers (PowerShell, Kernel-Process, WMI, BITS, .NET, Kernel-File, Kernel-Audit, DNS-Client).
-    for &(guid, keywords) in &[
-        (PS_GUID, 0x0000_0000_0000_0001u64),
-        (KERNEL_PROC_GUID, 0x50u64),       // Process (0x10) + Image Load (0x40)
-        (WMI_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
-        (BITS_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
-        (DOTNET_GUID, 0x0000_0000_0000_0008u64), // LoaderKeyword (Assembly Load)
-        (KERNEL_FILE_GUID, 0x0000_0000_0000_0A90u64), // Name(0x10) + Create(0x80) + Rename(0x200) + Delete(0x800)
-        (KERNEL_AUDIT_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
-        (DNS_CLIENT_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
-    ] {
+    for &(guid, keywords) in PROVIDERS {
         let _ = unsafe {
             EnableTraceEx2(
                 session_handle,
@@ -563,79 +482,90 @@ where
     }
 
     unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
-        if record.is_null() {
-            return;
-        }
-        let rec = unsafe { &*record };
-        let event_id = rec.EventHeader.EventDescriptor.Id;
-        let pid = rec.EventHeader.ProcessId;
-        let prov_d1 = rec.EventHeader.ProviderId.data1;
+        // Never allow a Rust panic to unwind across the Win32 `extern "system"` callback boundary.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if record.is_null() {
+                return;
+            }
+            let rec = unsafe { &*record };
+            let event_id = rec.EventHeader.EventDescriptor.Id;
+            let pid = rec.EventHeader.ProcessId;
+            let prov_d1 = rec.EventHeader.ProviderId.data1;
 
-        if rec.UserData.is_null() || rec.UserDataLength < 8 {
-            return;
-        }
-        let bytes = unsafe {
-            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
-        };
+            if rec.UserData.is_null() || rec.UserDataLength < 8 {
+                return;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
+            };
 
-        // 1. Microsoft-Windows-Kernel-Audit-API-Calls Event 5 (OpenProcess): binary [target_pid:u32][desired_access:u32].
-        if prov_d1 == 0xE02A841C && event_id == 5 && bytes.len() >= 8 {
-            let target_pid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            let desired_access = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            let lsass_pid = LSASS_PID.load(Ordering::Relaxed);
-            if let Some(alert) =
-                evaluate_lsass_open_event(pid, target_pid, lsass_pid, desired_access)
-            {
-                if let Some(slot) = ETW_CB.get() {
-                    if let Some(cb) = slot.lock().unwrap().as_ref() {
+            let emit = |alert: BehaviorAlert| {
+                if let Some(slot) = ETW_CB.get()
+                    && let Some(cb) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         cb(alert);
                     }
+            };
+
+            // 1. Microsoft-Windows-Kernel-Audit-API-Calls Event 5 (OpenProcess): binary [target_pid:u32][desired_access:u32].
+            if prov_d1 == 0xE02A841C && event_id == 5 && bytes.len() >= 8 {
+                let target_pid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let desired_access = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                let mut lsass_pid = LSASS_PID.load(Ordering::Relaxed);
+                if lsass_pid == 0
+                    && let Ok(procs) = snapshot_processes()
+                        && let Some(lsass) = procs
+                            .iter()
+                            .find(|p| p.exe_name.eq_ignore_ascii_case("lsass.exe"))
+                        {
+                            lsass_pid = lsass.pid;
+                            LSASS_PID.store(lsass_pid, Ordering::Relaxed);
+                        }
+                if let Some(alert) =
+                    evaluate_lsass_open_event(pid, target_pid, lsass_pid, desired_access)
+                {
+                    emit(alert);
                 }
+                return;
             }
-            return;
-        }
 
-        // 2. Microsoft-Windows-Kernel-File: record issuing PID -> filename for ransomware/watcher attribution.
-        if prov_d1 == 0xEDD08927 {
-            if let Some(name) = extract_utf16_path_hint(bytes) {
-                record_recent_file_pid(&name, pid);
-            }
-            return;
-        }
-
-        let provider_tag = match prov_d1 {
-            0xA0C1853B => "powershell",
-            0x1418EF04 => "wmi",
-            0xEF1CC15B => "bits",
-            0xE13C0D23 => "dotnet",
-            0x1C95126E => "dns_client",
-            _ => return,
-        };
-
-        if !matches!(
-            (provider_tag, event_id),
-            ("powershell", 4103 | 4104)
-                | ("wmi", 5861)
-                | ("bits", 3 | 16403)
-                | ("dotnet", 151)
-                | ("dns_client", 3008 | 3020)
-        ) {
-            return;
-        }
-
-        let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
-            .collect();
-        let text = String::from_utf16_lossy(&u16s);
-        if let Some(alert) = evaluate_etw_event(provider_tag, event_id, pid, &text) {
-            if let Some(slot) = ETW_CB.get() {
-                if let Some(cb) = slot.lock().unwrap().as_ref() {
-                    cb(alert);
+            // 2. Microsoft-Windows-Kernel-File: record issuing PID -> filename for ransomware/watcher attribution.
+            if prov_d1 == 0xEDD08927 {
+                if let Some(name) = extract_utf16_path_hint(bytes) {
+                    record_recent_file_pid(&name, pid);
                 }
+                return;
             }
-        }
+
+            let provider_tag = match prov_d1 {
+                0xA0C1853B => "powershell",
+                0x1418EF04 => "wmi",
+                0xEF1CC15B => "bits",
+                0xE13C0D23 => "dotnet",
+                0x1C95126E => "dns_client",
+                _ => return,
+            };
+
+            if !matches!(
+                (provider_tag, event_id),
+                ("powershell", 4103 | 4104)
+                    | ("wmi", 5861)
+                    | ("bits", 3 | 16403)
+                    | ("dotnet", 151)
+                    | ("dns_client", 3008 | 3020)
+            ) {
+                return;
+            }
+
+            let u16s: Vec<u16> = bytes
+                .as_chunks::<2>().0.iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
+                .collect();
+            let text = String::from_utf16_lossy(&u16s);
+            if let Some(alert) = evaluate_etw_event(provider_tag, event_id, pid, &text) {
+                emit(alert);
+            }
+        }));
     }
 
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
@@ -656,11 +586,11 @@ where
     let thread = thread::Builder::new()
         .name("rubber-etw-consumer".to_string())
         .spawn(move || {
-            let mut h = windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
+            let h = windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
                 Value: raw_handle,
             };
             unsafe {
-                let _ = ProcessTrace(&mut h, 1, null_mut(), null_mut());
+                let _ = ProcessTrace(&h, 1, null_mut(), null_mut());
             }
         })
         .map_err(|e| format!("Failed to spawn ETW consumer: {e}"))?;
@@ -696,7 +626,7 @@ fn stop_etw_session(session_name: &str, trace_handle: u64) {
             });
         }
     }
-    let name_w: Vec<u16> = session_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w = to_wide_str(session_name);
     let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 64;
     let mut prop_buf = vec![0u8; prop_size];
     let props = unsafe { &mut *(prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
@@ -715,7 +645,7 @@ pub fn default_tasks_dir() -> PathBuf {
 #[cfg(windows)]
 fn extract_utf16_path_hint(bytes: &[u8]) -> Option<String> {
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     // Locate a `\Device\` or `:\` path substring inside the ETW binary payload.
@@ -767,7 +697,7 @@ pub fn detect_sysmon_status() -> SysmonStatus {
     }
     let mut result = SysmonStatus::NotInstalled;
     for svc_name in ["Sysmon64", "Sysmon"] {
-        let w: Vec<u16> = svc_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let w = to_wide_str(svc_name);
         let h = unsafe { OpenServiceW(scm, w.as_ptr(), SERVICE_QUERY_STATUS) };
         if !h.is_null() {
             let mut st: SERVICE_STATUS = unsafe { zeroed() };
@@ -845,14 +775,8 @@ pub fn query_lsass_run_as_ppl() -> bool {
         REG_DWORD,
     };
 
-    let sub: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Lsa"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let val_name: Vec<u16> = "RunAsPPL"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let sub = to_wide_str(r"SYSTEM\CurrentControlSet\Control\Lsa");
+    let val_name = to_wide_str("RunAsPPL");
     let mut hkey: HKEY = null_mut();
     if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut hkey) }
         != ERROR_SUCCESS

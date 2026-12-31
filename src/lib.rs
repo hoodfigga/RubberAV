@@ -18,6 +18,7 @@ pub mod script;
 pub mod service;
 pub mod signatures;
 pub mod trust;
+pub mod util;
 pub mod verdict;
 pub mod watcher;
 pub mod wfp;
@@ -29,7 +30,10 @@ pub use behavior::{
     PersistenceEntry, ProcessInfo, ProcessTreeScorer,
 };
 pub use cache::{ScanCache, RULES_VERSION};
-pub use dashboard::{start_dashboard, start_dashboard_with_stores, DashboardHandle, EventHub};
+pub use dashboard::{
+    is_allowed_dashboard_host, is_allowed_origin, start_dashboard, start_dashboard_with_stores,
+    DashboardHandle, EventHub,
+};
 pub use doc::{
     analyze_html_smuggling, analyze_lnk, analyze_ooxml_bytes, analyze_pdf, looks_like_lnk,
     looks_like_pdf,
@@ -54,7 +58,9 @@ pub use network::{
     snapshot_tcp_connections, DnsCacheEntry, DomainAlert, NetworkAlert, TcpConnection,
     SYNTHETIC_TEST_C2_IP,
 };
-pub use quarantine::{QuarantineRecord, QuarantineVault, DEFAULT_RETENTION_SECS};
+pub use quarantine::{
+    validate_quarantine_id, QuarantineRecord, QuarantineVault, DEFAULT_RETENTION_SECS,
+};
 pub use ransomware::{
     default_protected_user_dirs, find_locking_pids, BackupEntry, BackupVault, RansomwareAlert,
     RansomwareConfig, RansomwareGuard, RansomwareGuardHandle, RansomwareStats,
@@ -67,7 +73,7 @@ pub use rules::{
 pub use scanner::{ScanConfig, ScanEngine};
 pub use service::{
     install_service, query_service_status, run_as_windows_service, start_service, stop_service,
-    uninstall_service, ServiceStateInfo, SERVICE_NAME,
+    uninstall_service, validate_service_binary_path, ServiceStateInfo, SERVICE_NAME,
 };
 pub use trust::{
     enumerate_alternate_streams, extract_embedded_cert_sha256s, parse_zone_identifier, read_motw,

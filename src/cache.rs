@@ -3,12 +3,12 @@
 //! signed-binary hash caching (`vcerts.db`) without requiring C/SQLite toolchains.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use redb::{Database, ReadTransaction, ReadableTableMetadata, TableDefinition};
 
 use crate::signatures::hex_encode;
 use crate::trust::{FileIdentity, TrustStatus};
+use crate::util::now_epoch_secs;
 use crate::verdict::{Category, FileKind, Finding, Verdict};
 
 /// Bump whenever detection rules or scoring logic change to invalidate stale cached verdicts.
@@ -41,11 +41,10 @@ pub struct CacheReader {
 
 impl ScanCache {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-        }
         let db = Database::create(path).map_err(|e| e.to_string())?;
         // Ensure tables exist on first creation so read transactions always succeed.
         let write_tx = db.begin_write().map_err(|e| e.to_string())?;
@@ -167,7 +166,7 @@ fn encode_verdict_entry(e: &CachedVerdictEntry) -> Vec<u8> {
     out.extend_from_slice(&e.identity.mtime_100ns.to_le_bytes());
     out.extend_from_slice(&e.identity.file_size.to_le_bytes());
     out.extend_from_slice(&e.sha256);
-    out.push(kind_to_u8(e.file_kind));
+    out.push(e.file_kind as u8);
     out.push(e.trust as u8);
     out.extend_from_slice(&e.score.to_le_bytes());
     let count = e.findings.len().min(32) as u8;
@@ -177,7 +176,7 @@ fn encode_verdict_entry(e: &CachedVerdictEntry) -> Vec<u8> {
         let id_bytes = f.rule_id.as_bytes();
         let det_bytes = f.detail.as_bytes();
         let mitre_bytes = f.mitre.as_deref().unwrap_or("").as_bytes();
-        out.push(cat_to_u8(f.category));
+        out.push(f.category as u8);
         out.extend_from_slice(&f.score.to_le_bytes());
         out.extend_from_slice(&(id_bytes.len().min(255) as u16).to_le_bytes());
         out.extend_from_slice(&id_bytes[..id_bytes.len().min(255)]);
@@ -197,7 +196,7 @@ fn decode_verdict_entry(id: FileIdentity, data: &[u8]) -> Option<CachedVerdictEn
     let mtime_100ns = u64::from_le_bytes(data[4..12].try_into().ok()?);
     let file_size = u64::from_le_bytes(data[12..20].try_into().ok()?);
     let sha256: [u8; 32] = data[20..52].try_into().ok()?;
-    let file_kind = kind_from_u8(data[52]);
+    let file_kind = FileKind::from_u8(data[52]);
     let trust = TrustStatus::from_u8(data[53]);
     let score = u32::from_le_bytes(data[54..58].try_into().ok()?);
     let count = data[58] as usize;
@@ -208,7 +207,7 @@ fn decode_verdict_entry(id: FileIdentity, data: &[u8]) -> Option<CachedVerdictEn
         if off + 7 > data.len() {
             return None;
         }
-        let category = cat_from_u8(data[off]);
+        let category = Category::from_u8(data[off]);
         let f_score = u32::from_le_bytes(data[off + 1..off + 5].try_into().ok()?);
         let id_len = u16::from_le_bytes(data[off + 5..off + 7].try_into().ok()?) as usize;
         off += 7;
@@ -254,66 +253,4 @@ fn decode_verdict_entry(id: FileIdentity, data: &[u8]) -> Option<CachedVerdictEn
         score,
         findings,
     })
-}
-
-fn kind_to_u8(k: FileKind) -> u8 {
-    match k {
-        FileKind::Pe => 1,
-        FileKind::Script => 2,
-        FileKind::Zip => 3,
-        FileKind::Gzip => 4,
-        FileKind::Document => 5,
-        FileKind::Lnk => 6,
-        FileKind::Pdf => 7,
-        FileKind::Html => 8,
-        FileKind::Other => 0,
-    }
-}
-
-fn kind_from_u8(v: u8) -> FileKind {
-    match v {
-        1 => FileKind::Pe,
-        2 => FileKind::Script,
-        3 => FileKind::Zip,
-        4 => FileKind::Gzip,
-        5 => FileKind::Document,
-        6 => FileKind::Lnk,
-        7 => FileKind::Pdf,
-        8 => FileKind::Html,
-        _ => FileKind::Other,
-    }
-}
-
-fn cat_to_u8(c: Category) -> u8 {
-    match c {
-        Category::Signature => 1,
-        Category::PeHeuristic => 2,
-        Category::ScriptHeuristic => 3,
-        Category::FileSpoof => 4,
-        Category::ArchiveGuard => 5,
-        Category::TrustCheck => 6,
-        Category::Behavior => 7,
-        Category::MemoryHeuristic => 8,
-    }
-}
-
-fn cat_from_u8(v: u8) -> Category {
-    match v {
-        1 => Category::Signature,
-        2 => Category::PeHeuristic,
-        3 => Category::ScriptHeuristic,
-        4 => Category::FileSpoof,
-        5 => Category::ArchiveGuard,
-        6 => Category::TrustCheck,
-        7 => Category::Behavior,
-        8 => Category::MemoryHeuristic,
-        _ => Category::Signature,
-    }
-}
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
