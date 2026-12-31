@@ -8,6 +8,7 @@ pub mod etw;
 pub mod exclusions;
 pub mod hardening;
 pub mod memscan;
+pub mod ml;
 pub mod network;
 pub mod pe;
 pub mod quarantine;
@@ -40,9 +41,10 @@ pub use doc::{
 };
 pub use etw::{
     audit_scheduled_tasks, default_tasks_dir, detect_sysmon_status, evaluate_etw_event,
-    evaluate_lsass_open_event, evaluate_powershell_scriptblock, generate_sysmon_config_xml,
-    lookup_recent_file_pid, parse_scheduled_task_xml, query_lsass_run_as_ppl,
-    record_recent_file_pid, start_etw_sensor, EtwSensorHandle, ScheduledTaskAudit, SysmonStatus,
+    evaluate_lsass_open_event, evaluate_powershell_scriptblock, format_tdh_property_value,
+    generate_sysmon_config_xml, lookup_recent_file_pid, parse_scheduled_task_xml,
+    query_lsass_run_as_ppl, record_recent_file_pid, start_etw_sensor, EtwSensorHandle,
+    ScheduledTaskAudit, SysmonStatus,
 };
 pub use exclusions::{ExclusionList, ExclusionSnapshot, ExclusionStore};
 pub use hardening::{
@@ -52,6 +54,11 @@ pub use hardening::{
 pub use memscan::{
     count_unshared_valid_pages, evaluate_private_exec_region, scan_process_memory, MemoryAlert,
     MemoryScanReport,
+};
+pub use ml::{
+    evaluate_stage2_laya, extract_lolbin_features, extract_pe_features, parse_laya_score_json,
+    parse_loopback_laya_endpoint, score_lolbin_anomaly, score_pe_anomaly, LolbinAutoencoder,
+    PeMicroClassifier, LOLBIN_AE_THRESHOLD, PE_ML_THRESHOLD,
 };
 pub use network::{
     evaluate_connection, evaluate_domain, is_external_ipv4, snapshot_dns_cache,
@@ -67,8 +74,9 @@ pub use ransomware::{
 };
 pub use rules::{
     generate_rule_keypair, load_rules_dir, parse_rules_text, sign_rules_file, test_rules_dir,
-    verify_rules_file, ExternalBlockedCertRule, ExternalDomainRule, ExternalImphashRule,
-    ExternalIpRule, HashFeedDb, LoadedRulePack, RuleTestReport,
+    update_open_threat_feeds, verify_rules_file, ExternalBlockedCertRule, ExternalDomainRule,
+    ExternalImphashRule, ExternalIpRule, FeedUpdateReport, HashFeedDb, LoadedRulePack,
+    RuleTestReport,
 };
 pub use scanner::{ScanConfig, ScanEngine};
 pub use service::{

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::ml::score_lolbin_anomaly;
 use crate::script::extract_decoded_base64;
 use crate::util::{findings_to_json, now_epoch_secs, score_findings};
 #[cfg(windows)]
@@ -205,6 +206,13 @@ pub fn evaluate_process(proc_info: &ProcessInfo) -> Option<BehaviorAlert> {
             );
         }
         evaluate_command_line(&exe, &normalized, &eval_lower, "", &mut findings);
+
+        // Stage-1 Pure-Rust LOLBin Autoencoder on live script-host / LOLBin command lines.
+        if SHELL_OR_LOLBIN_CHILDREN.contains(&exe.as_str())
+            && let Some(ae_finding) = score_lolbin_anomaly(cmd)
+        {
+            findings.push(ae_finding);
+        }
 
         // Decode PowerShell/script Base64 command-line payloads (including short `-e`/`-ec`/`-en`) and re-evaluate!
         if matches!(exe.as_str(), "powershell.exe" | "pwsh.exe" | "cmd.exe")

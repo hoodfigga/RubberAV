@@ -348,6 +348,9 @@ impl ScanEngine {
         }
 
         if let Some(doc_kind) = analyze_non_archive_document(path, data, out) {
+            if doc_kind == FileKind::Html && is_script_extension(path) {
+                let _ = analyze_script_content(path, data, out);
+            }
             return (doc_kind, false);
         }
 

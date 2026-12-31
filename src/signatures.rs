@@ -107,33 +107,33 @@ impl SignatureDb {
             detail: "Matched Rubber synthetic test signature".to_string(),
         });
 
-        // High-signal malicious capability strings (split so host AV does not false-flag).
+        // High-signal malicious capability strings (split so host AV and self-scans never false-flag).
         let split_rules: &[(&str, u32, &str, &str, &str)] = &[
             (
                 "SIG.CRED_SEKURLSA",
                 85,
-                "Credential dumper string indicator (sekurlsa::logonpasswords)",
+                "Credential dumper memory-access token indicator",
                 "sekurlsa::",
                 "logonpasswords",
             ),
             (
                 "SIG.CRED_LSADUMP",
                 80,
-                "Credential dumper string indicator (lsadump::sam)",
+                "Credential dumper SAM extraction token indicator",
                 "lsadump::",
                 "sam",
             ),
             (
                 "SIG.AMSI_BYPASS_FIELD",
                 65,
-                "Known AMSI in-memory bypass token (amsiInitFailed)",
+                "Known AMSI in-memory bypass field indicator",
                 "amsiInit",
                 "Failed",
             ),
             (
                 "SIG.REFLECTIVE_LOADER",
                 50,
-                "Reflective DLL injection export indicator (ReflectiveLoader)",
+                "Reflective DLL injection export indicator",
                 "Reflective",
                 "Loader",
             ),

@@ -244,8 +244,10 @@ fn make_etw_alert(
     }
 }
 
-/// Evaluates normalized driverless ETW events (WMI persistence 5861, BITS 3/16403,
-/// in-memory .NET assembly load 151, DNS-Client 3008/3020, or PowerShell ScriptBlock 4104).
+/// Evaluates normalized driverless ETW events across all 12 user-mode providers:
+/// PowerShell (4103/4104), WMI-Activity (11/23/5857/5858/5860/5861), BITS (3/16403),
+/// DotNETRuntime (143/151/152/155), DNS-Client (3008/3020), Backup (5/14/19/517/524),
+/// Audit-CVE (1), Eventlog (104), and TaskScheduler (106/140).
 pub fn evaluate_etw_event(
     provider: &str,
     event_id: u16,
@@ -276,6 +278,28 @@ pub fn evaluate_etw_event(
                 .with_mitre("T1546.003"),
             ))
         }
+        ("wmi", 11 | 23 | 5857 | 5858 | 5860) => {
+            let is_proc_create = (lower.contains("win32_process") && lower.contains("create"))
+                || (lower.contains("execmethod")
+                    && ["powershell", "cmd.exe", "mshta", "wscript", "rundll32", "certutil"]
+                        .iter()
+                        .any(|k| lower.contains(k)));
+            is_proc_create.then(|| {
+                make_etw_alert(
+                    "etw_wmi",
+                    pid,
+                    format!("WMI Process Creation / Method Exec (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.WMI_METHOD_EXEC",
+                        Category::Behavior,
+                        75,
+                        "WMI Win32_Process::Create or ExecMethod invoked shell/LOLBin",
+                    )
+                    .with_mitre("T1047"),
+                )
+            })
+        }
         ("bits", 3 | 16403) => {
             let risky = [".exe", ".dll", ".ps1", ".hta", "\\temp\\", "\\users\\public\\"]
                 .iter()
@@ -296,12 +320,15 @@ pub fn evaluate_etw_event(
                 )
             })
         }
-        ("dotnet", 151) => {
-            let hit = ["rubeus", "seatbelt", "sharphound", "sharpkatz", "safetykatz", "mimikatz", "donut", "covenant"]
-                .iter()
-                .any(|k| lower.contains(k));
-            hit.then(|| {
-                make_etw_alert(
+        ("dotnet", 151 | 152 | 155) => {
+            let known_tool = [
+                "rubeus", "seatbelt", "sharphound", "sharpkatz", "safetykatz", "mimikatz",
+                "donut", "covenant", "sharpdpapi", "sharpwmi", "certify", "whisker",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            if known_tool {
+                return Some(make_etw_alert(
                     "etw_dotnet",
                     pid,
                     format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"),
@@ -313,6 +340,114 @@ pub fn evaluate_etw_event(
                         "Known offensive C# assembly loaded into .NET runtime",
                     )
                     .with_mitre("T1620"),
+                ));
+            }
+            // Reflective/in-memory assembly load (Dynamic flag or empty/memory path + suspicious loader tokens).
+            let reflective = (lower.contains("assemblyflags=0x") || lower.contains("dynamic"))
+                && ["amsi", "etweventwrite", "virtualalloc", "createremotethread", "powershell"]
+                    .iter()
+                    .any(|k| lower.contains(k));
+            reflective.then(|| {
+                make_etw_alert(
+                    "etw_dotnet",
+                    pid,
+                    format!("Reflective .NET Dynamic Assembly Load (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.DOTNET_REFLECTIVE_LOAD",
+                        Category::Behavior,
+                        75,
+                        "Dynamic/in-memory .NET assembly exhibits evasion or injection indicators",
+                    )
+                    .with_mitre("T1620"),
+                )
+            })
+        }
+        ("dotnet", 143) => {
+            let tamper = (lower.contains("amsiscanbuffer") || lower.contains("amsiutils"))
+                || (lower.contains("etweventwrite") && lower.contains("patch"));
+            tamper.then(|| {
+                make_etw_alert(
+                    "etw_dotnet",
+                    pid,
+                    format!(".NET Runtime Method Tampering (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.DOTNET_METHOD_TAMPER",
+                        Category::Behavior,
+                        80,
+                        "DotNETRuntime MethodLoad indicates AMSI/ETW tampering method",
+                    )
+                    .with_mitre("T1562.001"),
+                )
+            })
+        }
+        ("backup", 5 | 14 | 19 | 517 | 524) => {
+            let catalog_wipe = ["delete", "catalog", "shadow", "backup", "wbadmin", "removed"]
+                .iter()
+                .any(|k| lower.contains(k));
+            catalog_wipe.then(|| {
+                make_etw_alert(
+                    "etw_backup",
+                    pid,
+                    format!("Windows Backup / Shadow-Copy Tampering (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.BACKUP_TAMPER",
+                        Category::Behavior,
+                        80,
+                        "Microsoft-Windows-Backup reported backup catalog or recovery modification",
+                    )
+                    .with_mitre("T1490"),
+                )
+            })
+        }
+        ("audit_cve", 1) => Some(make_etw_alert(
+            "etw_audit_cve",
+            pid,
+            format!("Windows Kernel CVE Exploit Attempt (pid={pid})"),
+            preview,
+            Finding::new(
+                "ETW.WINDOWS_CVE_EXPLOIT",
+                Category::Behavior,
+                90,
+                "Microsoft-Windows-Audit-CVE flagged a potential OS privilege-escalation exploit",
+            )
+            .with_mitre("T1068"),
+        )),
+        ("eventlog", 104) => Some(make_etw_alert(
+            "etw_eventlog",
+            pid,
+            format!("Windows Event Log Cleared (pid={pid})"),
+            preview,
+            Finding::new(
+                "ETW.EVENTLOG_CLEARED",
+                Category::Behavior,
+                75,
+                "Windows event log channel was cleared (defense evasion / anti-forensics)",
+            )
+            .with_mitre("T1070.001"),
+        )),
+        ("taskscheduler", 106 | 140) => {
+            let risky = [
+                "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+                "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\roaming\\",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            risky.then(|| {
+                make_etw_alert(
+                    "etw_taskscheduler",
+                    pid,
+                    format!("Suspicious Scheduled Task Registered (pid={pid})"),
+                    preview,
+                    Finding::new(
+                        "ETW.TASK_PERSISTENCE",
+                        Category::Behavior,
+                        70,
+                        "TaskScheduler registered/updated task invoking script host or drop-zone payload",
+                    )
+                    .with_mitre("T1053.005"),
                 )
             })
         }
@@ -407,27 +542,32 @@ where
     F: Fn(BehaviorAlert) + Send + Sync + 'static,
 {
     use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Diagnostics::Etw::{
-        EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
-        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_LOGFILEW,
-        EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
-        PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+        OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE, EVENT_RECORD,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
     };
 
     const SESSION_NAME: &str = "RubberAV_ETW_Realtime";
-    // Driverless ETW provider GUIDs: PowerShell, Kernel-Process, WMI, BITS, .NET, Kernel-File, Kernel-Audit, DNS-Client.
-    const PROVIDERS: &[(GUID, u64)] = &[
-        (GUID::from_u128(0xA0C1853B_5C40_4B15_8766_3CF1C58F985A), 0x0000_0000_0000_0001),
-        (GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716), 0x50),
-        (GUID::from_u128(0x1418EF04_B0B4_4623_BF7E_D74AB47BBDAA), u64::MAX),
-        (GUID::from_u128(0xEF1CC15B_46C1_414E_BB95_E76B077BD51E), u64::MAX),
-        (GUID::from_u128(0xE13C0D23_CCBC_4E12_931B_D9CC2EEE27E4), 0x0000_0000_0000_0008),
-        (GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289), 0x0000_0000_0000_0A90),
-        (GUID::from_u128(0xE02A841C_75A3_4FA7_AFC8_AE09CF9B7F23), u64::MAX),
-        (GUID::from_u128(0x1C95126E_7EEA_49A9_A3FE_A378B03DDB4D), u64::MAX),
+    // Driverless ETW provider GUIDs (all 12 work in Admin/SYSTEM user mode without PPL/ELAM):
+    // PowerShell, Kernel-Process, WMI-Activity, BITS-Client, DotNETRuntime, Kernel-File,
+    // Kernel-Audit-API-Calls, DNS-Client, Backup, Audit-CVE, Eventlog, TaskScheduler.
+    const PROVIDERS: &[(GUID, u64, &[u16])] = &[
+        (GUID::from_u128(0xA0C1853B_5C40_4B15_8766_3CF1C58F985A), 0x0000_0000_0000_0001, &[4103, 4104]),
+        (GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716), 0x50, &[]),
+        (GUID::from_u128(0x1418EF04_B0B4_4623_BF7E_D74AB47BBDAA), u64::MAX, &[11, 23, 5857, 5858, 5860, 5861]),
+        (GUID::from_u128(0xEF1CC15B_46C1_414E_BB95_E76B077BD51E), u64::MAX, &[3, 16403]),
+        (GUID::from_u128(0xE13C0D23_CCBC_4E12_931B_D9CC2EEE27E4), 0x0000_0000_0000_0038, &[143, 151, 152, 155]),
+        (GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289), 0x0000_0000_0000_0A90, &[]),
+        (GUID::from_u128(0xE02A841C_75A3_4FA7_AFC8_AE09CF9B7F23), u64::MAX, &[5]),
+        (GUID::from_u128(0x1C95126E_7EEA_49A9_A3FE_A378B03DDB4D), u64::MAX, &[3008, 3020]),
+        (GUID::from_u128(0x1DB28F2E_8F80_4027_8C5A_A11F7F10F62D), u64::MAX, &[5, 14, 19, 517, 524]),
+        (GUID::from_u128(0x85A62A0D_7E17_485F_9D4F_749A287193A6), u64::MAX, &[1]),
+        (GUID::from_u128(0xFC65DDD8_D6EF_4962_83D5_6E5CFE9CE148), u64::MAX, &[104]),
+        (GUID::from_u128(0xDE7B24EA_73C8_4A09_985D_5BDADCFA9017), u64::MAX, &[106, 140]),
     ];
 
     static LSASS_PID: AtomicU32 = AtomicU32::new(0);
@@ -466,19 +606,8 @@ where
         return Err(format!("StartTraceW failed (Win32 error {st})"));
     }
 
-    for &(guid, keywords) in PROVIDERS {
-        let _ = unsafe {
-            EnableTraceEx2(
-                session_handle,
-                &guid,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                TRACE_LEVEL_INFORMATION as u8,
-                keywords,
-                0,
-                0,
-                null(),
-            )
-        };
+    for &(guid, keywords, event_ids) in PROVIDERS {
+        enable_provider_with_id_filter(session_handle, &guid, keywords, event_ids);
     }
 
     unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
@@ -542,26 +671,39 @@ where
                 0xEF1CC15B => "bits",
                 0xE13C0D23 => "dotnet",
                 0x1C95126E => "dns_client",
+                0x1DB28F2E => "backup",
+                0x85A62A0D => "audit_cve",
+                0xFC65DDD8 => "eventlog",
+                0xDE7B24EA => "taskscheduler",
                 _ => return,
             };
 
             if !matches!(
                 (provider_tag, event_id),
                 ("powershell", 4103 | 4104)
-                    | ("wmi", 5861)
+                    | ("wmi", 11 | 23 | 5857 | 5858 | 5860 | 5861)
                     | ("bits", 3 | 16403)
-                    | ("dotnet", 151)
+                    | ("dotnet", 143 | 151 | 152 | 155)
                     | ("dns_client", 3008 | 3020)
+                    | ("backup", 5 | 14 | 19 | 517 | 524)
+                    | ("audit_cve", 1)
+                    | ("eventlog", 104)
+                    | ("taskscheduler", 106 | 140)
             ) {
                 return;
             }
 
-            let u16s: Vec<u16> = bytes
-                .as_chunks::<2>().0.iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
-                .collect();
-            let text = String::from_utf16_lossy(&u16s);
+            // Prefer schema-aware TDH property extraction (`tdh.dll`), falling back to raw UTF-16 scan.
+            let text = extract_tdh_event_text(rec).unwrap_or_else(|| {
+                let u16s: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            });
             if let Some(alert) = evaluate_etw_event(provider_tag, event_id, pid, &text) {
                 emit(alert);
             }
@@ -640,6 +782,211 @@ fn stop_etw_session(session_name: &str, trace_handle: u64) {
 
 pub fn default_tasks_dir() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\Tasks")
+}
+
+#[cfg(windows)]
+fn enable_provider_with_id_filter(
+    session_handle: windows_sys::Win32::System::Diagnostics::Etw::CONTROLTRACE_HANDLE,
+    guid: &windows_sys::core::GUID,
+    keywords: u64,
+    event_ids: &[u16],
+) {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        EnableTraceEx2, ENABLE_TRACE_PARAMETERS, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, TRACE_LEVEL_INFORMATION,
+    };
+
+    if event_ids.is_empty() {
+        let _ = unsafe {
+            EnableTraceEx2(
+                session_handle,
+                guid,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                keywords,
+                0,
+                0,
+                null(),
+            )
+        };
+        return;
+    }
+
+    // Build EVENT_FILTER_EVENT_ID buffer: [FilterIn=1u8, Reserved=0u8, Count:u16, Events:[u16; N]].
+    let mut filter_buf = Vec::with_capacity(4 + event_ids.len() * 2);
+    filter_buf.push(1u8); // FilterIn = TRUE (allow only listed Event IDs inside ETW logger)
+    filter_buf.push(0u8);
+    filter_buf.extend_from_slice(&(event_ids.len() as u16).to_le_bytes());
+    for &id in event_ids {
+        filter_buf.extend_from_slice(&id.to_le_bytes());
+    }
+
+    let mut desc = EVENT_FILTER_DESCRIPTOR {
+        Ptr: filter_buf.as_ptr() as u64,
+        Size: filter_buf.len() as u32,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+    let mut params: ENABLE_TRACE_PARAMETERS = unsafe { zeroed() };
+    params.Version = 2; // ENABLE_TRACE_PARAMETERS_VERSION_2
+    params.EnableFilterDesc = &mut desc;
+    params.FilterDescCount = 1;
+
+    let st = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            guid,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            keywords,
+            0,
+            0,
+            &params,
+        )
+    };
+    // If the OS/provider rejects event-ID kernel filtering, fall back cleanly to unfiltered enable.
+    if st != windows_sys::Win32::Foundation::ERROR_SUCCESS {
+        let _ = unsafe {
+            EnableTraceEx2(
+                session_handle,
+                guid,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                keywords,
+                0,
+                0,
+                null(),
+            )
+        };
+    }
+    let _ = size_of::<EVENT_FILTER_DESCRIPTOR>();
+}
+
+/// Formats a single scalar TDH property buffer (`tdh.dll`) into a readable string.
+pub fn format_tdh_property_value(in_type: u16, raw: &[u8]) -> Option<String> {
+    match in_type {
+        // TDH_INTYPE_UNICODESTRING (1)
+        1 => {
+            let u16s: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .take_while(|&w| w != 0)
+                .collect();
+            let s = String::from_utf16_lossy(&u16s).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        // TDH_INTYPE_ANSISTRING (2)
+        2 => {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        // TDH_INTYPE_INT32 (7) / UINT32 (8) / HEXINT32 (20)
+        7 | 8 | 20 if raw.len() >= 4 => {
+            let v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            Some(if in_type == 20 { format!("0x{v:x}") } else { v.to_string() })
+        }
+        // TDH_INTYPE_INT64 (9) / UINT64 (10) / HEXINT64 (21)
+        9 | 10 | 21 if raw.len() >= 8 => {
+            let v = u64::from_le_bytes(raw[..8].try_into().ok()?);
+            Some(if in_type == 21 { format!("0x{v:x}") } else { v.to_string() })
+        }
+        _ => None,
+    }
+}
+
+/// Decodes typed manifest properties from a live `EVENT_RECORD` using `tdh.dll`
+/// (`TdhGetEventInformation` + `TdhGetProperty`), returning clean `Name=Value` text.
+#[cfg(windows)]
+fn extract_tdh_event_text(
+    record: &windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD,
+) -> Option<String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        TdhGetEventInformation, TdhGetProperty, TdhGetPropertySize, PROPERTY_DATA_DESCRIPTOR,
+        PropertyStruct, TRACE_EVENT_INFO,
+    };
+
+    const MAX_INFO_BYTES: usize = 64 * 1024;
+    const MAX_PROP_BYTES: usize = 32 * 1024;
+
+    let mut buf_size = 0u32;
+    let st = unsafe { TdhGetEventInformation(record, 0, null(), null_mut(), &mut buf_size) };
+    if st != ERROR_INSUFFICIENT_BUFFER || buf_size == 0 || (buf_size as usize) > MAX_INFO_BYTES {
+        return None;
+    }
+
+    let mut info_buf = vec![0u8; buf_size as usize];
+    let info_ptr = info_buf.as_mut_ptr() as *mut TRACE_EVENT_INFO;
+    if unsafe { TdhGetEventInformation(record, 0, null(), info_ptr, &mut buf_size) } != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let info = unsafe { &*info_ptr };
+    let prop_count = (info.TopLevelPropertyCount as usize).min(32);
+    if prop_count == 0 {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut prop_buf = Vec::new();
+    for idx in 0..prop_count {
+        let epi = unsafe { &*info.EventPropertyInfoArray.as_ptr().add(idx) };
+        if (epi.Flags & PropertyStruct) != 0 {
+            continue;
+        }
+        let name_off = epi.NameOffset as usize;
+        if name_off == 0 || name_off >= info_buf.len() {
+            continue;
+        }
+        let name_u16s: Vec<u16> = info_buf[name_off..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&w| w != 0)
+            .collect();
+        if name_u16s.is_empty() {
+            continue;
+        }
+        let prop_name = String::from_utf16_lossy(&name_u16s);
+        let in_type = unsafe { epi.Anonymous1.nonStructType.InType };
+
+        let desc = PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: unsafe { info_buf.as_ptr().add(name_off) } as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        };
+        let mut prop_sz = 0u32;
+        if unsafe { TdhGetPropertySize(record, 0, null(), 1, &desc, &mut prop_sz) } != ERROR_SUCCESS
+            || prop_sz == 0
+            || (prop_sz as usize) > MAX_PROP_BYTES
+        {
+            continue;
+        }
+        prop_buf.resize(prop_sz as usize, 0);
+        if unsafe {
+            TdhGetProperty(record, 0, null(), 1, &desc, prop_sz, prop_buf.as_mut_ptr())
+        } != ERROR_SUCCESS
+        {
+            continue;
+        }
+        if let Some(val) = format_tdh_property_value(in_type, &prop_buf[..prop_sz as usize]) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&prop_name);
+            out.push('=');
+            out.push_str(&val);
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(windows)]
@@ -804,4 +1151,67 @@ pub fn query_lsass_run_as_ppl() -> bool {
 #[cfg(not(windows))]
 pub fn query_lsass_run_as_ppl() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tdh_scalar_formatting_handles_strings_and_ints() {
+        let wide: Vec<u8> = "Win32_Process\0"
+            .encode_utf16()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(format_tdh_property_value(1, &wide).as_deref(), Some("Win32_Process"));
+        assert_eq!(format_tdh_property_value(2, b"wbadmin\0").as_deref(), Some("wbadmin"));
+        assert_eq!(format_tdh_property_value(8, &4104u32.to_le_bytes()).as_deref(), Some("4104"));
+        assert_eq!(format_tdh_property_value(20, &0x10u32.to_le_bytes()).as_deref(), Some("0x10"));
+        assert_eq!(format_tdh_property_value(1, &[0, 0]), None);
+    }
+
+    #[test]
+    fn new_driverless_etw_providers_fire_cleanly() {
+        let cve = evaluate_etw_event("audit_cve", 1, 1337, "CVEID=CVE-2024-0001").unwrap();
+        assert_eq!(cve.findings[0].rule_id, "ETW.WINDOWS_CVE_EXPLOIT");
+        assert_eq!(cve.severity, Severity::Malicious);
+
+        let log_clr = evaluate_etw_event("eventlog", 104, 2222, "Channel=Security").unwrap();
+        assert_eq!(log_clr.findings[0].rule_id, "ETW.EVENTLOG_CLEARED");
+
+        let bak = evaluate_etw_event("backup", 524, 3333, "Operation=delete backup catalog").unwrap();
+        assert_eq!(bak.findings[0].rule_id, "ETW.BACKUP_TAMPER");
+        assert!(evaluate_etw_event("backup", 524, 3333, "Status=scheduled ok").is_none());
+
+        let task = evaluate_etw_event(
+            "taskscheduler",
+            106,
+            4444,
+            "TaskName=\\Updater Action=powershell.exe -w hidden",
+        )
+        .unwrap();
+        assert_eq!(task.findings[0].rule_id, "ETW.TASK_PERSISTENCE");
+        assert!(evaluate_etw_event("taskscheduler", 106, 4444, "TaskName=\\Microsoft\\Maintenance").is_none());
+
+        let wmi = evaluate_etw_event(
+            "wmi",
+            23,
+            5555,
+            "Operation=Start IWbemServices::ExecMethod - Win32_Process::Create powershell.exe",
+        )
+        .unwrap();
+        assert_eq!(wmi.findings[0].rule_id, "ETW.WMI_METHOD_EXEC");
+
+        let dotnet = evaluate_etw_event(
+            "dotnet",
+            152,
+            6666,
+            "AssemblyFlags=0x2 FullyQualifiedAssemblyName=DynamicLoader AmsiScanBuffer",
+        )
+        .unwrap();
+        assert_eq!(dotnet.findings[0].rule_id, "ETW.DOTNET_REFLECTIVE_LOAD");
+
+        let dotnet_m = evaluate_etw_event("dotnet", 143, 6666, "MethodName=AmsiScanBuffer").unwrap();
+        assert_eq!(dotnet_m.findings[0].rule_id, "ETW.DOTNET_METHOD_TAMPER");
+    }
 }

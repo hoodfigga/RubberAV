@@ -464,7 +464,7 @@ pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<Pe
         }
     }
 
-    Some(PeSummary {
+    let summary = PeSummary {
         is_64bit,
         has_signature_table,
         entry_point_rva,
@@ -473,7 +473,11 @@ pub fn analyze_pe(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> Option<Pe
         total_imports,
         imphash,
         overlay_size,
-    })
+    };
+    if let Some(ml_finding) = crate::ml::score_pe_anomaly(&summary, data.len()) {
+        out.push(ml_finding);
+    }
+    Some(summary)
 }
 
 fn normalize_imphash_dll(raw: &str) -> String {

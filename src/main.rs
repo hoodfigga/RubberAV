@@ -16,7 +16,8 @@ use rubber::{
     query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
     snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
     start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
-    uninstall_service, verify_or_seal_binary_integrity, verify_rules_file, AppPaths, BackupVault,
+    uninstall_service, update_open_threat_feeds, verify_or_seal_binary_integrity,
+    verify_rules_file, AppPaths, BackupVault,
     BehaviorConfig, BehaviorMonitor, EventHub, ExclusionSnapshot, ExclusionStore, Finding,
     HashFeedDb, IntegrityStatus, LoadedRulePack, PersistenceEntry, QuarantineVault,
     RansomwareConfig, RansomwareGuard, RealtimeShield, ScanCache, ScanConfig, ScanEngine,
@@ -101,7 +102,7 @@ fn print_usage() {
            rubber wfp <block-ip <ipv4> | isolate-app <exe_path>> (dynamic Ring-0 session; Ctrl+C releases)\n  \
            rubber sysmon <status | config>\n  \
            rubber tasks [--dir <path>] [--json]\n  \
-           rubber rules <list | test [dir] [--pubkey <pub>] | keygen <dir> | sign <file> --key <priv> | verify <file> --pubkey <pub> | import-csv <file> [--source <name>]>\n  \
+           rubber rules <list | update [--abusech-key <key>] | test [dir] [--pubkey <pub>] | keygen <dir> | sign <file> --key <priv> | verify <file> --pubkey <pub> | import-csv <file> [--source <name>]>\n  \
            rubber service <status | install | uninstall | start | stop | run>\n  \
            rubber recover <list | rollback [dir]> [--backup-dir <dir>]\n  \
            rubber quarantine <list | restore <id> [--to <path>] [--no-exclude] | delete <id> | purge [--days N]>\n  \
@@ -220,6 +221,7 @@ fn run_rules(args: &[String]) -> CmdResult {
     let dp = default_paths();
     let (mut rules_dir, mut feed_db_path) = (dp.rules_dir, dp.feed_db_path);
     let (mut key_path, mut pubkey_path) = (None, None);
+    let mut abusech_key = std::env::var("ABUSECH_AUTH_KEY").ok();
     let mut source_name = String::from("external_feed");
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 1;
@@ -229,6 +231,7 @@ fn run_rules(args: &[String]) -> CmdResult {
             "--feed-db" => feed_db_path = next_path(args, &mut i, "--feed-db")?,
             "--key" => key_path = Some(next_path(args, &mut i, "--key")?),
             "--pubkey" => pubkey_path = Some(next_path(args, &mut i, "--pubkey")?),
+            "--abusech-key" => abusech_key = Some(next_str(args, &mut i, "--abusech-key")?.to_string()),
             "--source" => source_name = next_str(args, &mut i, "--source")?.to_string(),
             s => pos.push(s),
         }
@@ -236,6 +239,19 @@ fn run_rules(args: &[String]) -> CmdResult {
     }
 
     match action {
+        "update" => {
+            let rep = update_open_threat_feeds(&rules_dir, &feed_db_path, abusech_key.as_deref())?;
+            println!("Threat-Intel Feeds Updated:");
+            println!("  SHA-256 hashes imported : {}", rep.hashes_imported);
+            println!("  C2 IP rules written     : {}", rep.ip_rules_written);
+            println!("  Malware domain rules    : {}", rep.domain_rules_written);
+            for s in &rep.sources {
+                println!("  [OK] {s}");
+            }
+            for w in &rep.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
         "list" => {
             let (engine, pack, feed) = build_engine_with_rules(&rules_dir, pubkey_path.as_deref(), &feed_db_path)?;
             let (fc, fg) = feed.map(|f| f.count_and_generation()).unwrap_or((0, 0));

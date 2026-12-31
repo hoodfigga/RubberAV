@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::ml::{evaluate_stage2_laya, score_lolbin_anomaly};
+use crate::util::score_findings;
 use crate::verdict::{Category, Finding};
 
 const EXECUTABLE_EXTS: &[&str] = &[
@@ -20,7 +22,8 @@ const DOCUMENT_OR_MEDIA_EXTS: &[&str] = &[
 /// (exact SHA-256 and signature matching still scan these files).
 const NON_EXEC_SOURCE_EXTS: &[&str] = &[
     "rs", "c", "cc", "cpp", "cxx", "h", "hpp", "go", "java", "kt", "cs", "swift", "md", "rst",
-    "toml", "yaml", "yml", "json", "lock", "css", "scss", "sql",
+    "toml", "yaml", "yml", "json", "lock", "css", "scss", "sql", "xml", "cdxml", "ps1xml", "xsd",
+    "mof",
 ];
 
 pub fn is_script_extension(path: &Path) -> bool {
@@ -88,29 +91,91 @@ pub fn analyze_file_spoofing(path: &Path, is_pe_magic: bool, out: &mut Vec<Findi
 }
 
 /// Strips PowerShell backtick (`` ` ``) and cmd caret (`^`) escape obfuscation before rule matching.
+/// Only counts *non-standard* in-word escapes as obfuscation so normal PS escapes (`` `n ``, `` `r ``,
+/// `` `t ``, `` `" ``, `` `$ ``, line-continuations) and regex `^` anchors never false-positive.
 fn deobfuscate_script_text(text: &str) -> (String, usize, usize) {
     let mut out = String::with_capacity(text.len());
-    let mut backticks = 0usize;
-    let mut carets = 0usize;
+    let mut obf_backticks = 0usize;
+    let mut obf_carets = 0usize;
     let mut chars = text.chars().peekable();
+    let mut prev_alnum = false;
     while let Some(ch) = chars.next() {
         if ch == '`' {
-            backticks += 1;
             if let Some(&next) = chars.peek()
                 && !matches!(next, '\r' | '\n')
             {
+                let is_std_ps_esc = matches!(
+                    next.to_ascii_lowercase(),
+                    '0' | 'a' | 'b' | 'e' | 'f' | 'n' | 'r' | 't' | 'u' | 'v' | '`' | '"' | '\'' | '$'
+                );
+                if !is_std_ps_esc && next.is_ascii_alphabetic() {
+                    obf_backticks += 1;
+                }
                 continue;
             }
-        } else if ch == '^' {
-            carets += 1;
-            if let Some(next) = chars.next() {
-                out.push(next);
+        } else if ch == '^'
+            && let Some(next) = chars.next()
+        {
+            if prev_alnum && next.is_ascii_alphanumeric() {
+                obf_carets += 1;
             }
+            prev_alnum = next.is_ascii_alphanumeric();
+            out.push(next);
             continue;
         }
+        prev_alnum = ch.is_ascii_alphanumeric();
         out.push(ch);
     }
-    (out, backticks, carets)
+    (out, obf_backticks, obf_carets)
+}
+
+fn has_ascii_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].find(word) {
+        let start = pos + rel;
+        let end = start + wb.len();
+        let left_ok = start == 0 || !hb[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn tokens_within_window(haystack: &str, a_tokens: &[&str], b_tokens: &[&str], max_dist: usize) -> bool {
+    let find_positions = |toks: &[&str]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for &tok in toks {
+            let mut pos = 0;
+            while let Some(rel) = haystack[pos..].find(tok) {
+                let start = pos + rel;
+                let end = start + tok.len();
+                let hb = haystack.as_bytes();
+                let need_wb = tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                let ok = !need_wb
+                    || ((start == 0 || !hb[start - 1].is_ascii_alphanumeric())
+                        && (end == hb.len() || !hb[end].is_ascii_alphanumeric()));
+                if ok {
+                    out.push(start);
+                }
+                pos = start + 1;
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let pa = find_positions(a_tokens);
+    if pa.is_empty() {
+        return false;
+    }
+    let pb = find_positions(b_tokens);
+    pa.iter().any(|&a| pb.iter().any(|&b| a.abs_diff(b) <= max_dist))
 }
 
 /// Analyzes script files (and textual payloads) including backtick/caret deobfuscation and inline Base64 decoding.
@@ -152,6 +217,11 @@ pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) 
 
     score_script_text(&lower, "", raw_backticks, raw_carets, out);
 
+    // Stage-1 Pure-Rust LOLBin Autoencoder catches novel/unseen structural obfuscation.
+    if let Some(ae_finding) = score_lolbin_anomaly(&text) {
+        out.push(ae_finding);
+    }
+
     // Extract & decode Base64 blobs (handles both PowerShell UTF-16LE `-enc` and UTF-8 blobs).
     for decoded in extract_decoded_base64(&deobf) {
         let (dec_deobf, db, dc) = deobfuscate_script_text(&decoded);
@@ -166,6 +236,15 @@ pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) 
                 "Suspicious commands concealed inside Base64-encoded payload",
             ));
             break;
+        }
+    }
+
+    // Optional Stage-2 local Laya semantic tie-breaker (only fires on gray-zone 30..=69 verdicts
+    // when user explicitly sets RUBBER_LAYA_URL=http://127.0.0.1:<port>/score).
+    if let Ok(laya_url) = std::env::var("RUBBER_LAYA_URL") {
+        let cur_score = score_findings(out);
+        if let Some(laya_finding) = evaluate_stage2_laya(&laya_url, &deobf, cur_score) {
+            out.push(laya_finding);
         }
     }
 
@@ -196,22 +275,37 @@ fn score_script_text(
         );
     }
 
-    // 2. Download-and-execute cradle (includes ClickFix `irm ... | iex` and `Invoke-RestMethod`).
-    let has_exec = lower.contains("iex")
-        || lower.contains("invoke-expression")
-        || lower.contains("start-process")
-        || lower.contains("wscript.shell")
-        || lower.contains("shellexecute");
-    let has_download = lower.contains("downloadstring")
-        || lower.contains("downloadfile")
-        || lower.contains("net.webclient")
-        || lower.contains("invoke-webrequest")
-        || lower.contains("invoke-restmethod")
-        || (lower.contains("irm ") && (lower.contains("http://") || lower.contains("https://")))
-        || lower.contains("bitsadmin")
-        || (lower.contains("certutil") && lower.contains("urlcache"))
-        || (lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")));
-    if has_download && has_exec {
+    // 2. Download-and-execute cradle (word-bounded + 400-char proximity window including actual
+    // network/URL context so manifest files with `HelpInfoURI = 'https://...'` never false-positive).
+    const EXEC_TOKENS: &[&str] = &[
+        "iex",
+        "invoke-expression",
+        "start-process",
+        "wscript.shell",
+        "shellexecute",
+    ];
+    const DOWNLOAD_TOKENS: &[&str] = &[
+        ".downloadstring(",
+        ".downloadfile(",
+        "net.webclient",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "irm",
+        "bitsadmin",
+        "certutil",
+    ];
+    const NET_CONTEXT: &[&str] = &[
+        "http://",
+        "https://",
+        "net.webclient",
+        ".downloadstring(",
+        ".downloadfile(",
+        "urlcache",
+        "bitsadmin",
+    ];
+    let has_cradle = tokens_within_window(lower, DOWNLOAD_TOKENS, EXEC_TOKENS, 400)
+        && tokens_within_window(lower, NET_CONTEXT, EXEC_TOKENS, 400);
+    if has_cradle {
         out.push(
             Finding::new(
                 "SCRIPT.DOWNLOAD_CRADLE",
@@ -221,7 +315,7 @@ fn score_script_text(
             )
             .with_mitre("T1059.001"),
         );
-    } else if lower.contains("certutil")
+    } else if has_ascii_word(lower, "certutil")
         && (lower.contains("urlcache") || lower.contains("-decode") || lower.contains("/decode"))
     {
         out.push(
@@ -233,7 +327,9 @@ fn score_script_text(
             )
             .with_mitre("T1105"),
         );
-    } else if lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")) {
+    } else if has_ascii_word(lower, "mshta")
+        && (lower.contains("http://") || lower.contains("https://"))
+    {
         out.push(
             Finding::new(
                 "SCRIPT.LOLBIN_MSHTA",
@@ -300,8 +396,8 @@ fn score_script_text(
         ));
     }
 
-    // 6. Heavy backtick or cmd caret obfuscation.
-    if backticks >= 10 || carets >= 10 {
+    // 6. Heavy non-standard backtick or in-word cmd caret obfuscation.
+    if backticks >= 5 || carets >= 6 {
         out.push(
             Finding::new(
                 "SCRIPT.BACKTICK_OBFUSCATION",

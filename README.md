@@ -15,15 +15,15 @@ RubberAV combines static analysis, incremental caching, cryptographic signature 
 | Module | File | Function |
 | :--- | :--- | :--- |
 | Static & Streaming Scanner | `src/scanner.rs`, `src/signatures.rs` | Multi-threaded file walker, SHA-256 matching, SIMD Aho-Corasick pattern matching, and 64 KiB streaming for files over 32 MiB. |
-| PE Structural Analyzer | `src/pe.rs` | Bounds-checked PE32/PE32+ parser evaluating executable-section Shannon entropy, packer section names, RWX sections, entry-point anomalies, Mandiant `imphash`, PE overlay payloads, and multi-API import combinations (injection, hollowing, keylogging, non-CRT anti-debugging). |
-| Document, LNK, PDF & HTML | `src/doc.rs` | Pure-Rust parsers for binary `.lnk` (MS-SHLLINK) weaponized shortcuts, OOXML (`.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`) VBA auto-exec macros, remote templates, Excel DDE formulas, PDF active actions (`/JavaScript`, `/OpenAction`, `/Launch`), and HTML smuggling droppers. |
-| Script & Spoof Analyzer | `src/script.rs` | Detects Unicode RLO (`U+202E`) filenames, double extensions, PE-as-document masquerading, PowerShell/LOLBin download cradles, shadow-copy deletion, AV tampering, and UTF-16LE/UTF-8 Base64 payloads while exempting compiled source extensions (`.rs`, `.c`, `.go`, `.java`) from heuristic noise. |
-| Archive Guard | `src/archive.rs` | Recursive ZIP and GZIP inspection with depth (`5`), entry count (`256`), byte (`32 MiB` / `64 MiB`), and decompression ratio (`100x`) limits to prevent zip bombs. |
+| PE Structural Analyzer & Micro-ML | `src/pe.rs`, `src/ml.rs` | Bounds-checked PE32/PE32+ parser evaluating executable-section Shannon entropy, packer section names, RWX sections, entry-point anomalies, Mandiant `imphash`, PE overlay payloads, multi-API import combinations, and a 228-byte pure-Rust PE neural classifier (`ML.PE_NEURAL_CLASSIFIER`). |
+| Document, LNK, PDF & HTML | `src/doc.rs` | Pure-Rust parsers for binary `.lnk` (MS-SHLLINK) weaponized shortcuts, OOXML (`.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`) VBA auto-exec macros, remote templates, Excel DDE formulas, PDF active actions (`/JavaScript`, `/OpenAction`, `/Launch`, `#XX` hex names), and HTML/HTA smuggling droppers. |
+| Script, Spoof & LOLBin Autoencoder | `src/script.rs`, `src/ml.rs` | Detects Unicode RLO (`U+202E`) filenames, double extensions, PE-as-document masquerading, PowerShell/LOLBin download cradles, shadow-copy deletion, AV tampering, UTF-16LE/UTF-8 Base64 payloads, and novel zero-signature obfuscation via a 724-byte pure-Rust bottleneck autoencoder (`ML.LOLBIN_AUTOENCODER`), plus an opt-in loopback-only Stage-2 semantic tie-breaker (`RUBBER_LAYA_URL`). |
+| Archive Guard | `src/archive.rs` | Pure-Rust ZIP64/Deflate/Stored and GZIP inspection with dual-header `ARCHIVE.ZIP_CLOAKING` detection and depth (`5`), entry count (`256`), byte (`32 MiB` / `64 MiB`), and decompression ratio (`100x`) limits. |
 | NTFS Cache, MotW, ADS & Trust | `src/cache.rs`, `src/trust.rs` | Persistent `redb` verdict cache keyed by NTFS `(volume_serial, file_index)` and validated against `mtime`, file size, and active rules version. Reads NTFS `:Zone.Identifier` (Mark-of-the-Web), enumerates and scans hidden NTFS Alternate Data Streams (`FindFirstStreamW`), verifies embedded and `.cat` Authenticode signatures (`WinVerifyTrust`), and checks offline blocked certificate thumbprints (`CryptQueryObject`). |
-| External Rules & Feeds | `src/rules.rs` | Loads `.rules` packs (`hash`, `pattern`, `hex`, `ip`, `domain`, `imphash`, `blocked_cert`) with optional Ed25519 signature verification (`ed25519-dalek`), pre-activation staging smoke tests (`rubber rules test`), and constant-RAM `redb` SHA-256 CSV feed import. Cache entries invalidate automatically when rules change. |
+| External Rules & Live Threat Feeds | `src/rules.rs` | Loads `.rules` packs (`hash`, `pattern`, `hex`, `ip`, `domain`, `imphash`, `blocked_cert`) with optional Ed25519 signature verification (`ed25519-dalek`), pre-activation staging smoke tests (`rubber rules test`), constant-RAM `redb` SHA-256 feed import, and one-command native WinHTTP HTTPS feed updates (`rubber rules update` pulling Feodo Tracker C2 IPs, URLhaus online malware domains/IPs, community SHA-256 hashes, and optional authenticated MalwareBazaar CSV). |
 | Quarantine & Exclusions | `src/quarantine.rs`, `src/exclusions.rs` | Encrypts isolated files at rest with ChaCha20-Poly1305 AEAD (`*.rqv`) using a DPAPI-sealed master key, verifies integrity before restore, supports 30-day retention purge, and enforces SHA-256 and boundary-checked path exclusions (rejecting drive roots and wildcards). |
 | Real-Time File Shield | `src/watcher.rs` | Overlapped `ReadDirectoryChangesW` directory watcher with write-completion debouncing (`150 ms` default), transient lock retries, and optional auto-quarantine. |
-| Behavioral Monitor & ETW | `src/behavior.rs`, `src/etw.rs` | Tracks process creation, parent-child chains, process-tree cumulative group scoring, cmdline caret/quote deobfuscation, and MITRE ATT&CK tags via `CreateToolhelp32Snapshot` and `NtQueryInformationProcess`; watches `HKCU\...\Run` and `RunOnce` with `RegNotifyChangeKeyValue`; audits Scheduled Task XML; detects user-installed Sysmon (`rubber sysmon config` generates Event 27 PE-block XML); and optionally subscribes to elevated driverless ETW (`Kernel-Process` 1/5, `PowerShell` 4103/4104, `WMI-Activity` 5861, `Bits-Client` 3/16403, `DotNETRuntime` 151, `Kernel-File`, `Kernel-Audit-API-Calls` Event 5 LSASS access, and `DNS-Client` 3008/3020). |
+| Behavioral Monitor & TDH ETW | `src/behavior.rs`, `src/etw.rs` | Tracks process creation, parent-child chains, process-tree cumulative group scoring, cmdline caret/quote deobfuscation, LOLBin autoencoder scoring, and MITRE ATT&CK tags via `CreateToolhelp32Snapshot` and `NtQueryInformationProcess`; watches `HKCU\...\Run` and `RunOnce` with `RegNotifyChangeKeyValue`; audits Scheduled Task XML; detects user-installed Sysmon (`rubber sysmon config`); and optionally subscribes to 12 driverless ETW providers using `tdh.dll` typed event decoding and kernel-side Event ID filtering (`PowerShell`, `Kernel-Process`, `WMI-Activity`, `Bits-Client`, `DotNETRuntime`, `Kernel-File`, `Kernel-Audit-API-Calls`, `DNS-Client`, `Backup`, `Audit-CVE`, `Eventlog`, `TaskScheduler`). |
 | Process Memory Scanner | `src/memscan.rs` | Non-admin user-mode `VirtualQueryEx`, `ReadProcessMemory`, `K32QueryWorkingSetEx`, and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` scanner detecting unbacked `MEM_PRIVATE` PE images, in-memory signatures, unbacked thread starts, copy-on-write patched OS security DLLs (`ntdll`, `amsi`, `advapi32`, `kernelbase`), and process hollowing, herpaderping, and ghosting without trusting the PEB. |
 | Network, DNS & WFP Containment | `src/network.rs`, `src/wfp.rs` | Maps active IPv4 TCP connections to owning PIDs (`GetExtendedTcpTable`), inspects the local Windows DNS cache (`DnsGetCacheDataTable`), flags LOLBin/drop-zone sockets, C2 ports, blocked IPs/domains, and DGA domains, and provides dynamic-session Ring-0 WFP outbound IP/app blocking (`fwpuclnt.dll`, `FWPM_SESSION_FLAG_DYNAMIC`) with mandatory loopback and self exemptions when elevated. |
 | Ransomware Guard | `src/ransomware.rs` | Plants hidden canary files, stores gzip-compressed snapshots across ~95 user document/code/database/archive/media extensions in `redb`, detects canary tampering, high-entropy overwrite bursts, and mass ransomware-extension renames, optionally suspends offending processes via Windows Restart Manager (`RmGetList`) fused with `Kernel-File` ETW issuing-PID attribution + `NtSuspendProcess`, and rolls back damaged files. |
@@ -41,7 +41,10 @@ Measured on Windows x64 (`8` worker threads) scanning a directory of `1,060` fil
 | Live process and `HKCU` Run-key audit (`171` to `181` processes) | `6.7 ms` to `7.7 ms` |
 | Live IPv4 TCP and DNS cache audit (`103` to `114` TCP entries) | `7.9 ms` to `8.7 ms` |
 | Live user-mode process memory and thread start-address scan (`33` processes, `130` exec regions) | `772.1 ms` |
-| Automated integration test suite (`27` tests) | `1.13 s` |
+| Automated unit and integration test suite (`35` tests) | `1.16 s` |
+| Release binary size (`opt-level = 3`, thin LTO, stripped) | `6.64 MiB` |
+| Real-world clean corpus false positives (`672` Windows PowerShell modules + `200` `System32` PEs + `node_modules`/minified JS) | `0 / 880` (`0.00%` FPR) |
+| Synthetic capability benchmark (`bench/run_benchmark.ps1`: static, evasion/novel obfuscation, live dummy ransomware rollback) | `7/7` static, `8/8` evasion, `12/12` files restored |
 
 ## Build and Test
 
@@ -56,9 +59,10 @@ Measured on Windows x64 (`8` worker threads) scanning a directory of `1,060` fil
 cargo test
 cargo build --release
 .\target\release\rubber.exe selftest
+.\bench\run_benchmark.ps1
 ```
 
-All tests use benign synthetic fixtures (EICAR decoded in memory, synthetic PE64 headers, benign PowerShell Base64 strings, synthetic zip bomb, and isolated temp directories). No live malware is required or included.
+All tests and `bench/run_benchmark.ps1` use benign synthetic fixtures (EICAR decoded in memory, synthetic PE64 headers, benign PowerShell Base64 strings, synthetic zip cloaking, and an isolated dummy-file ransomware test). To run the benchmark inside an isolated Windows Sandbox (requires Windows Sandbox feature enabled), double-click `bench/rubberav-sandbox.wsb`. For live malware corpus recall testing, use an air-gapped Hyper-V Windows VM checkpoint with networking, clipboard, and drive redirection disabled. No live malware is required or included.
 
 ## CLI Reference
 
@@ -85,7 +89,9 @@ rubber sysmon status
 rubber sysmon config
 rubber tasks
 
-# External rules, staging smoke tests, Ed25519 signing, and SHA-256 threat feed import
+# External rules, live open threat feeds, staging smoke tests, Ed25519 signing, and CSV feed import
+rubber rules update
+rubber rules update --abusech-key <personal-auth-key>
 rubber rules list
 rubber rules test ".\rules" --pubkey ".\keys\rules_public.key"
 rubber rules keygen ".\keys"

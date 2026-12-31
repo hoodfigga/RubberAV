@@ -13,7 +13,7 @@
 //! in `rules_hashes.redb` so 100k+ hashes use near-zero RAM during scanning.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::exclusions::parse_sha256_hex;
 use crate::signatures::{hex_encode, ExternalPatternRule};
-use crate::util::zeroize_bytes;
+use crate::util::{write_atomic_safe, zeroize_bytes};
 
 const MAX_RULES_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -123,40 +123,9 @@ impl HashFeedDb {
     /// Imports SHA-256 hashes from a plain list or CSV feed (e.g. MalwareBazaar / Abuse.ch).
     /// Extracts the first valid 64-hex token per non-comment line in a single batched ACID commit.
     pub fn import_feed_file(&self, path: &Path, source_label: &str) -> Result<usize, String> {
-        let file = File::open(path).map_err(|e| format!("Cannot open feed '{}': {e}", path.display()))?;
-        let reader = BufReader::new(file);
-        let mut parsed: Vec<([u8; 32], String)> = Vec::new();
-
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // Handle CSV (`"sha256","family",...`) or whitespace-delimited lines.
-            let fields: Vec<&str> = if trimmed.contains(',') {
-                trimmed
-                    .split(',')
-                    .map(|f| f.trim().trim_matches('"'))
-                    .collect()
-            } else {
-                trimmed.split_whitespace().collect()
-            };
-            if let Some((idx, digest)) = fields
-                .iter()
-                .enumerate()
-                .find_map(|(i, f)| parse_sha256_hex(f).ok().map(|d| (i, d)))
-            {
-                let label = fields
-                    .get(idx + 1)
-                    .filter(|s| !s.is_empty() && s.len() <= 80)
-                    .map(|s| format!("{source_label}:{s}"))
-                    .unwrap_or_else(|| source_label.to_string());
-                parsed.push((digest, label));
-            }
-        }
-
-        self.insert_hashes(&parsed)
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("Cannot open feed '{}': {e}", path.display()))?;
+        self.insert_hashes(&parse_sha256_feed_text(&text, source_label))
     }
 
     pub fn insert_hashes(&self, entries: &[([u8; 32], String)]) -> Result<usize, String> {
@@ -514,5 +483,372 @@ fn nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Summary returned by `update_open_threat_feeds` (`rubber rules update`).
+#[derive(Debug, Clone, Default)]
+pub struct FeedUpdateReport {
+    pub hashes_imported: usize,
+    pub ip_rules_written: usize,
+    pub domain_rules_written: usize,
+    pub sources: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+const FEODO_IP_FEED_URL: &str = "https://feodotracker.abuse.ch/downloads/ipblocklist.txt";
+const URLHAUS_DOMAINS_URL: &str =
+    "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt";
+const COMMUNITY_SHA256_URL: &str =
+    "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-aa.txt";
+
+/// Parses an IP-per-line blocklist (Feodo Tracker) into normalized IPv4 rules.
+pub fn parse_ip_feed_text(text: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Ok(ip) = t.parse::<Ipv4Addr>()
+            && !ip.is_private()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && seen.insert(ip)
+        {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Parses mixed online malware host/domain lines (URLhaus filter) into validated `(ips, domains)`.
+pub fn parse_urlhaus_feed_text(text: &str, max_items: usize) -> (Vec<Ipv4Addr>, Vec<String>) {
+    let mut ips = Vec::new();
+    let mut domains = Vec::new();
+    let mut seen_ip = std::collections::HashSet::new();
+    let mut seen_dom = std::collections::HashSet::new();
+    for line in text.lines() {
+        if ips.len() + domains.len() >= max_items {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+            continue;
+        }
+        // Handle optional hosts-file prefix (`0.0.0.0 bad.example`).
+        let token = t.split_whitespace().last().unwrap_or("");
+        if let Ok(ip) = token.parse::<Ipv4Addr>() {
+            if !ip.is_private() && !ip.is_loopback() && !ip.is_unspecified() && seen_ip.insert(ip) {
+                ips.push(ip);
+            }
+            continue;
+        }
+        let dom = token.trim_matches('.').to_ascii_lowercase();
+        let valid_dom = dom.len() >= 4
+            && dom.len() <= 253
+            && dom.contains('.')
+            && !dom.ends_with(".local")
+            && dom != "localhost"
+            && dom
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        if valid_dom && seen_dom.insert(dom.clone()) {
+            domains.push(dom);
+        }
+    }
+    (ips, domains)
+}
+
+/// Parses plain or CSV SHA-256 hash feed text into `(digest, label)` entries for `HashFeedDb`.
+pub fn parse_sha256_feed_text(text: &str, source_label: &str) -> Vec<([u8; 32], String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = if trimmed.contains(',') {
+            trimmed
+                .split(',')
+                .map(|f| f.trim().trim_matches('"'))
+                .collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if let Some((idx, digest)) = fields
+            .iter()
+            .enumerate()
+            .find_map(|(i, f)| parse_sha256_hex(f).ok().map(|d| (i, d)))
+        {
+            let label = fields
+                .get(idx + 1)
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .map(|s| format!("{source_label}:{s}"))
+                .unwrap_or_else(|| source_label.to_string());
+            out.push((digest, label));
+        }
+    }
+    out
+}
+
+/// Validates an HTTPS-only URL and returns `(host, port, path)` for WinHTTP.
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Only HTTPS feed URLs are allowed".to_string())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "Invalid HTTPS port")?),
+        None => (host_port, 443),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(format!("Invalid feed URL '{url}'"));
+    }
+    Ok((host.to_string(), port, path.to_string()))
+}
+
+/// Minimal HTTPS GET over Windows' native WinHTTP TLS stack (zero external HTTP/TLS crates).
+#[cfg(windows)]
+fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+    use crate::util::to_wide_str;
+
+    struct Guard(*mut core::ffi::c_void);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
+
+    let (host, port, path) = parse_https_url(url)?;
+    let agent_w = to_wide_str("RubberAV/1.4 (ThreatFeedUpdater)");
+    let host_w = to_wide_str(&host);
+    let path_w = to_wide_str(&path);
+    let get_w = to_wide_str("GET");
+
+    let h_sess = Guard(unsafe {
+        WinHttpOpen(agent_w.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+    });
+    if h_sess.0.is_null() {
+        return Err("WinHttpOpen failed".to_string());
+    }
+    unsafe { WinHttpSetTimeouts(h_sess.0, 10_000, 10_000, 15_000, 25_000) };
+
+    let h_conn = Guard(unsafe { WinHttpConnect(h_sess.0, host_w.as_ptr(), port, 0) });
+    if h_conn.0.is_null() {
+        return Err(format!("WinHttpConnect failed for {host}"));
+    }
+
+    let h_req = Guard(unsafe {
+        WinHttpOpenRequest(
+            h_conn.0,
+            get_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if h_req.0.is_null() {
+        return Err(format!("WinHttpOpenRequest failed for {url}"));
+    }
+
+    if unsafe { WinHttpSendRequest(h_req.0, null(), 0, null(), 0, 0, 0) } == 0
+        || unsafe { WinHttpReceiveResponse(h_req.0, null_mut()) } == 0
+    {
+        return Err(format!("HTTPS request failed for {url}"));
+    }
+
+    let mut status_code = 0u32;
+    let mut status_sz = std::mem::size_of::<u32>() as u32;
+    let ok_st = unsafe {
+        WinHttpQueryHeaders(
+            h_req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut status_sz,
+            null_mut(),
+        )
+    };
+    if ok_st == 0 || status_code != 200 {
+        return Err(format!("HTTP {status_code} from {url}"));
+    }
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let mut avail = 0u32;
+        if unsafe { WinHttpQueryDataAvailable(h_req.0, &mut avail) } == 0 {
+            return Err(format!("WinHttpQueryDataAvailable failed for {url}"));
+        }
+        if avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(chunk.len());
+        let mut got = 0u32;
+        if unsafe { WinHttpReadData(h_req.0, chunk.as_mut_ptr().cast(), to_read as u32, &mut got) }
+            == 0
+        {
+            return Err(format!("WinHttpReadData failed for {url}"));
+        }
+        if got == 0 {
+            break;
+        }
+        if out.len().saturating_add(got as usize) > max_bytes {
+            return Err(format!("Feed exceeded {max_bytes}-byte safety cap: {url}"));
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn https_get_bytes(_url: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+    Err("Built-in WinHTTP feed updater requires Windows".to_string())
+}
+
+/// Downloads and atomically activates open threat-intelligence feeds:
+/// Feodo Tracker C2 IPs, URLhaus online malware domains/IPs, community SHA-256 malware hashes,
+/// and (when `abusech_key` is provided) authenticated MalwareBazaar recent CSV hashes.
+pub fn update_open_threat_feeds(
+    rules_dir: &Path,
+    feed_db_path: &Path,
+    abusech_key: Option<&str>,
+) -> Result<FeedUpdateReport, String> {
+    fs::create_dir_all(rules_dir).map_err(|e| format!("Cannot create rules dir: {e}"))?;
+    let mut rep = FeedUpdateReport::default();
+
+    // 1. Feodo Tracker active botnet C2 IPs
+    match https_get_bytes(FEODO_IP_FEED_URL, 2 * 1024 * 1024) {
+        Ok(raw) => {
+            let ips = parse_ip_feed_text(&String::from_utf8_lossy(&raw));
+            let mut body = String::from("# Auto-generated by RubberAV from Feodo Tracker\n");
+            for ip in &ips {
+                body.push_str(&format!(
+                    "ip 85 FEED.FEODO_C2 {ip} | Active Feodo Tracker botnet C2 IP\n"
+                ));
+            }
+            write_atomic_safe(
+                &rules_dir.join("feed_feodo_ips.rules"),
+                body.as_bytes(),
+                "feed",
+                true,
+            )?;
+            rep.ip_rules_written += ips.len();
+            rep.sources.push(format!("feodo_c2 ({} IPs)", ips.len()));
+        }
+        Err(e) => rep.warnings.push(format!("Feodo feed skipped: {e}")),
+    }
+
+    // 2. URLhaus online active malware domains & IPs
+    match https_get_bytes(URLHAUS_DOMAINS_URL, 4 * 1024 * 1024) {
+        Ok(raw) => {
+            let (ips, doms) = parse_urlhaus_feed_text(&String::from_utf8_lossy(&raw), 10_000);
+            let mut body = String::from("# Auto-generated by RubberAV from URLhaus online filter\n");
+            for ip in &ips {
+                body.push_str(&format!(
+                    "ip 75 FEED.URLHAUS_IP {ip} | Active URLhaus malware hosting IP\n"
+                ));
+            }
+            for d in &doms {
+                body.push_str(&format!(
+                    "domain 80 FEED.URLHAUS_DOMAIN {d} | Active URLhaus malware distribution domain\n"
+                ));
+            }
+            write_atomic_safe(
+                &rules_dir.join("feed_urlhaus.rules"),
+                body.as_bytes(),
+                "feed",
+                true,
+            )?;
+            rep.ip_rules_written += ips.len();
+            rep.domain_rules_written += doms.len();
+            rep.sources
+                .push(format!("urlhaus_online ({} IPs, {} domains)", ips.len(), doms.len()));
+        }
+        Err(e) => rep.warnings.push(format!("URLhaus feed skipped: {e}")),
+    }
+
+    // 3. Community SHA-256 malware hash feed -> redb constant-RAM HashFeedDb
+    let db = HashFeedDb::open(feed_db_path)?;
+    match https_get_bytes(COMMUNITY_SHA256_URL, 16 * 1024 * 1024) {
+        Ok(raw) => {
+            let entries = parse_sha256_feed_text(&String::from_utf8_lossy(&raw), "community_sha256");
+            let n = db.insert_hashes(&entries)?;
+            rep.hashes_imported += n;
+            rep.sources.push(format!("community_sha256 ({n} hashes)"));
+        }
+        Err(e) => rep.warnings.push(format!("Community SHA-256 feed skipped: {e}")),
+    }
+
+    // 4. Optional authenticated MalwareBazaar recent CSV if user supplied abuse.ch Auth-Key
+    if let Some(key) = abusech_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            let mb_url = format!("https://mb-api.abuse.ch/v2/files/exports/{key}/recent.csv");
+            match https_get_bytes(&mb_url, 16 * 1024 * 1024) {
+                Ok(raw) => {
+                    let entries = parse_sha256_feed_text(&String::from_utf8_lossy(&raw), "malwarebazaar");
+                    let n = db.insert_hashes(&entries)?;
+                    rep.hashes_imported += n;
+                    rep.sources.push(format!("malwarebazaar_recent ({n} hashes)"));
+                }
+                Err(e) => rep.warnings.push(format!("MalwareBazaar feed skipped: {e}")),
+            }
+        } else {
+            rep.warnings.push("Ignored invalid abuse.ch Auth-Key characters".to_string());
+        }
+    }
+
+    if rep.sources.is_empty() {
+        return Err(format!("All threat feeds failed: {}", rep.warnings.join("; ")));
+    }
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    #[test]
+    fn feed_parsers_filter_comments_private_ips_and_invalid_urls() {
+        let ips = parse_ip_feed_text("# comment\n127.0.0.1\n192.168.1.1\n162.243.103.246\n162.243.103.246\n");
+        assert_eq!(ips, vec![Ipv4Addr::new(162, 243, 103, 246)]);
+
+        let (uips, doms) = parse_urlhaus_feed_text(
+            "! header\n0.0.0.0 evil-drop.example.com\n1.117.74.144\nlocalhost\nbad domain\n",
+            100,
+        );
+        assert_eq!(uips, vec![Ipv4Addr::new(1, 117, 74, 144)]);
+        assert_eq!(doms, vec!["evil-drop.example.com".to_string()]);
+
+        let hashes = parse_sha256_feed_text(
+            "# sha256\n275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f\nnot_a_hash\n",
+            "test_feed",
+        );
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].1, "test_feed");
+
+        assert!(parse_https_url("https://feodotracker.abuse.ch/downloads/ipblocklist.txt").is_ok());
+        assert!(parse_https_url("http://insecure.example.com/feed.txt").is_err());
     }
 }
