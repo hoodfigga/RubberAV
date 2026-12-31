@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use rubber::behavior::{read_hkcu_run_values, HKCU_RUN_KEYS};
 use rubber::exclusions::parse_sha256_hex;
-use rubber::signatures::{decode_eicar_for_test, SYNTHETIC_TEST_MARKER_PARTS};
+use rubber::signatures::{decode_eicar_for_test, decode_synthetic_marker_for_test};
 use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
-    detect_sysmon_status, evaluate_connection, evaluate_domain, evaluate_persistence_entry,
-    evaluate_process, generate_rule_keypair, generate_sysmon_config_xml, harden_directory_acl,
-    install_service, launch_desktop_app, load_rules_dir, query_lsass_run_as_ppl,
+    detect_sysmon_status, enable_process_self_protection, evaluate_connection, evaluate_domain,
+    evaluate_persistence_entry, evaluate_process, generate_rule_keypair, generate_sysmon_config_xml,
+    harden_directory_acl, install_service, launch_desktop_app, load_rules_dir,
+    query_lsass_run_as_ppl,
     query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
     snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
     start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
@@ -91,7 +92,7 @@ fn print_usage() {
     println!(
         "RubberAV v1.4.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
-           rubber app [--arm]   (launch standalone native desktop application dialog)\n  \
+           rubber app [--arm] [--show]  (launch desktop app in system tray; --show opens window immediately)\n  \
            rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--wfp-block] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
            rubber scan <path> [--quarantine] [--rules <dir>] [--pubkey <file>] [--json] [--all]\n                     [--threads N] [--max-depth N] [--no-archives] [--cache <path> | --no-cache]\n                     [--no-verify] [--vault <dir>] [--exclusions <path>]\n  \
            rubber watch [dir1 dir2 ...] [--quarantine] [--debounce-ms N] [--no-recursive] [--json] [--all]\n  \
@@ -208,8 +209,26 @@ fn wait_for_ctrl_c() {
     }
 }
 
+#[cfg(windows)]
+fn hide_standalone_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    // Detach only when Windows spawned a fresh console solely for this GUI launch
+    // (preserves stdout/stderr when launched from an existing PowerShell/CMD terminal).
+    if count <= 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_standalone_console() {}
+
 fn run_desktop_app(args: &[String]) -> CmdResult {
-    launch_desktop_app(default_paths(), args.iter().any(|a| a == "--arm"))?;
+    hide_standalone_console();
+    let auto_arm = args.iter().any(|a| a == "--arm");
+    let start_visible = args.iter().any(|a| a == "--show");
+    launch_desktop_app(default_paths(), auto_arm, start_visible)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -342,6 +361,7 @@ fn run_service(args: &[String]) -> CmdResult {
             println!("Stopped Windows Service '{name}'.");
         }
         "run" => run_as_windows_service(|stop_flag| {
+            let _ = enable_process_self_protection();
             let dp = default_paths();
             let _ = harden_directory_acl(&dp.data_dir);
             let (engine, _, _) = build_engine_with_rules(&dp.rules_dir, None, &dp.feed_db_path)
@@ -1321,7 +1341,7 @@ fn run_exclude(args: &[String]) -> CmdResult {
 fn run_selftest() -> ExitCode {
     let engine = ScanEngine::new();
     let cfg = ScanConfig::default();
-    let synth = format!("{}{}", SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1);
+    let synth = decode_synthetic_marker_for_test();
     let cases = [
         ("clean_notes.txt", b"Hello from RubberAV benign test file.".to_vec(), Severity::Clean),
         ("eicar.com", decode_eicar_for_test(), Severity::Malicious),

@@ -610,7 +610,7 @@ fn evaluate_command_line(
     // 5. Security / Defender tampering.
     let av_tamper = (lower.contains("set-mppreference") && lower.contains("disablerealtimemonitoring"))
         || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
-        || (lower.contains("amsiutils") && lower.contains("amsiinitfailed"));
+        || (lower.contains("amsiutils") && lower.contains("failed") && lower.contains("amsiinit"));
     if av_tamper {
         out.push(
             Finding::new(

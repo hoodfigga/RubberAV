@@ -4,9 +4,9 @@
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,10 @@ use crate::etw::{
     query_lsass_run_as_ppl, start_etw_sensor, EtwSensorHandle, SysmonStatus,
 };
 use crate::exclusions::{parse_sha256_hex, ExclusionList, ExclusionStore};
-use crate::hardening::{harden_directory_acl, verify_or_seal_binary_integrity, IntegrityStatus};
+use crate::hardening::{
+    enable_process_self_protection, harden_directory_acl, verify_or_seal_binary_integrity,
+    IntegrityStatus, SelfProtectionStatus,
+};
 use crate::memscan::{scan_process_memory, MemoryScanReport};
 use crate::network::{
     evaluate_connection, evaluate_domain, snapshot_dns_cache, snapshot_tcp_connections,
@@ -52,6 +55,8 @@ use crate::watcher::{default_watch_paths, RealtimeShield, ShieldEvent, ShieldHan
 use crate::wfp::{WfpBlocker, WfpRuleRecord};
 
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+#[cfg(windows)]
+const ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/rubber.ico");
 
 // RubberAV Modern Yellow-on-Obsidian design tokens (matched to assets/banner.png & icon.png).
 const BG_CANVAS: Color32 = Color32::from_rgb(12, 17, 23);
@@ -163,14 +168,26 @@ enum WorkerMsg {
     RollbackDone(Result<Vec<PathBuf>, String>),
 }
 
-/// Launches the standalone RubberAV native desktop application dialog.
-pub fn launch_desktop_app(paths: AppPaths, auto_arm: bool) -> Result<(), String> {
+/// Launches the standalone RubberAV native desktop application.
+/// By default (`start_visible = false`), RubberAV launches silently into the Windows system tray
+/// with process self-protection enabled; clicking the tray icon (or launching a second instance)
+/// reveals the window, and clicking the window close (`X`) button minimizes back to the tray.
+pub fn launch_desktop_app(
+    paths: AppPaths,
+    auto_arm: bool,
+    start_visible: bool,
+) -> Result<(), String> {
+    if wake_existing_tray_instance() {
+        return Ok(());
+    }
+    let self_prot = enable_process_self_protection();
     let icon = egui::IconData { rgba: ICON_64_RGBA.to_vec(), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RubberAV v1.4.0")
             .with_inner_size([1240.0, 790.0])
             .with_min_inner_size([960.0, 640.0])
+            .with_visible(start_visible)
             .with_icon(Arc::new(icon)),
         centered: true,
         ..Default::default()
@@ -178,7 +195,7 @@ pub fn launch_desktop_app(paths: AppPaths, auto_arm: bool) -> Result<(), String>
     eframe::run_native(
         "RubberAV",
         options,
-        Box::new(move |cc| Ok(Box::new(RubberApp::new(cc, paths, auto_arm)))),
+        Box::new(move |cc| Ok(Box::new(RubberApp::new(cc, paths, auto_arm, start_visible, self_prot)))),
     )
     .map_err(|e| format!("Failed launching desktop UI: {e}"))
 }
@@ -232,10 +249,23 @@ struct RubberApp {
     doctor: Option<DoctorSnapshot>,
     show_sysmon_xml: bool,
     toast: Option<(String, bool, Instant)>,
+    self_prot: SelfProtectionStatus,
+    tray: Option<TrayHost>,
+    tray_rx: Receiver<TrayCmd>,
+    armed_flag: Arc<AtomicBool>,
+    quit_flag: Arc<AtomicBool>,
+    minimized_hint_shown: bool,
+    pending_initial_hide_frames: u8,
 }
 
 impl RubberApp {
-    fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, auto_arm: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        paths: AppPaths,
+        auto_arm: bool,
+        start_visible: bool,
+        self_prot: SelfProtectionStatus,
+    ) -> Self {
         configure_rubber_theme(&cc.egui_ctx);
         let feed_db = paths
             .feed_db_path
@@ -254,6 +284,16 @@ impl RubberApp {
             .flatten();
 
         let (tx, rx) = mpsc::channel();
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let armed_flag = Arc::new(AtomicBool::new(auto_arm));
+        let quit_flag = Arc::new(AtomicBool::new(false));
+        let tray = TrayHost::start(
+            cc.egui_ctx.clone(),
+            tray_tx,
+            Arc::clone(&armed_flag),
+            Arc::clone(&quit_flag),
+            !start_visible,
+        );
         let scan_target = default_watch_paths()
             .into_iter()
             .next()
@@ -309,6 +349,13 @@ impl RubberApp {
             doctor: None,
             show_sysmon_xml: false,
             toast: None,
+            self_prot,
+            tray,
+            tray_rx,
+            armed_flag,
+            quit_flag,
+            minimized_hint_shown: false,
+            pending_initial_hide_frames: if start_visible { 0 } else { 3 },
         };
         app.refresh_local_stores();
         app.spawn_doctor_refresh();
@@ -437,6 +484,10 @@ impl RubberApp {
         }
 
         self.shields = Some(ActiveShields { fs: fs_handle, beh: beh_handle, etw: etw_handle, rw: rw_handle, etw_note });
+        self.armed_flag.store(true, Ordering::Relaxed);
+        if let Some(ref tray) = self.tray {
+            tray.refresh_tooltip();
+        }
         self.hub.push_event("shield", "INFO", "Real-Time Protection Armed".into(), "File Shield, Behavioral Monitor, and Ransomware Guard are online".into());
         self.refresh_local_stores();
         self.set_toast("Real-Time Protection is now ACTIVE.", false);
@@ -447,9 +498,50 @@ impl RubberApp {
             s.stop();
         }
         self.wfp = None;
+        self.armed_flag.store(false, Ordering::Relaxed);
+        if let Some(ref tray) = self.tray {
+            tray.refresh_tooltip();
+        }
         self.wfp_status = "Standby (dynamic Ring-0 session released)".into();
         self.hub.push_event("shield", "INFO", "Real-Time Protection Paused".into(), "All background watchers and canaries cleanly stopped".into());
         self.set_toast("Real-Time Protection stopped.", false);
+    }
+
+    fn request_clean_quit(&mut self, ctx: &egui::Context) {
+        self.quit_flag.store(true, Ordering::SeqCst);
+        if let Some(s) = self.shields.take() {
+            s.stop();
+        }
+        self.wfp = None;
+        if let Some(tray) = self.tray.take() {
+            tray.stop();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn drain_tray_commands(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCmd::Show => {
+                    self.pending_initial_hide_frames = 0;
+                    show_main_window();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCmd::ToggleArm => {
+                    self.pending_initial_hide_frames = 0;
+                    if self.shields.is_some() {
+                        self.disarm_protection();
+                    } else {
+                        self.arm_protection();
+                    }
+                }
+                TrayCmd::Quit => {
+                    self.request_clean_quit(ctx);
+                }
+            }
+        }
     }
 
     fn spawn_scan(&mut self, target: PathBuf) {
@@ -746,12 +838,36 @@ impl Drop for RubberApp {
     fn drop(&mut self) {
         if let Some(s) = self.shields.take() { s.stop(); }
         self.wfp = None;
+        if let Some(t) = self.tray.take() { t.stop(); }
     }
 }
 
 impl eframe::App for RubberApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_messages();
+        self.drain_tray_commands(ctx);
+
+        // `eframe` forces windows visible after frame 0; hide back to tray when launched tray-first.
+        if self.pending_initial_hide_frames > 0 {
+            self.pending_initial_hide_frames -= 1;
+            hide_main_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+
+        // Red Close (`X`) button minimizes cleanly to the system tray instead of killing protection;
+        // only explicit `Quit RubberAV` (tray menu / System tab) or Windows shutdown sets `quit_flag`.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_flag.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            hide_main_window();
+            if !self.minimized_hint_shown {
+                self.minimized_hint_shown = true;
+                if let Some(ref tray) = self.tray {
+                    tray.show_minimized_balloon();
+                }
+            }
+        }
         if self.shields.is_some() || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules || self.busy_feeds {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -1604,6 +1720,7 @@ impl RubberApp {
                     .show(ui, |ui| {
                         for (k, v, col) in [
                             ("Data Directory", doc.acl_note.as_str(), TEXT_PRIMARY),
+                            ("Self-Protection", self.self_prot.note.as_str(), if self.self_prot.process_dacl_hardened { GREEN } else { YELLOW }),
                             ("Binary Integrity", doc.integrity.as_str(), SKY),
                             ("Windows Service", doc.service_status.as_str(), TEXT_PRIMARY),
                             ("LSASS PPL (RunAsPPL)", if doc.lsass_ppl { "ENABLED (RunAsPPL=1)" } else { "Disabled (enable RunAsPPL=1 recommended)" }, if doc.lsass_ppl { GREEN } else { YELLOW }),
@@ -1630,6 +1747,11 @@ impl RubberApp {
                     ui.ctx().copy_text(generate_sysmon_config_xml().to_string());
                     self.set_toast("Copied Sysmon Event 27 XML config to clipboard.", false);
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Quit RubberAV").clicked() {
+                        self.request_clean_quit(ui.ctx());
+                    }
+                });
             });
             if self.show_sysmon_xml {
                 ui.add_space(6.0);
@@ -2105,3 +2227,491 @@ pub fn pick_file_dialog(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 pub fn pick_file_dialog(_title: &str) -> Option<PathBuf> { None }
+
+// ============================================================================
+// Native Windows Notification Area / System Tray Icon (Zero External Crates)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+enum TrayCmd {
+    Show,
+    ToggleArm,
+    Quit,
+}
+
+#[cfg(windows)]
+const TRAY_CLASS_NAME: &str = "RubberAV_TrayHost_v1";
+#[cfg(windows)]
+const WM_TRAY_CALLBACK: u32 = 0x8001; // WM_APP + 1
+#[cfg(windows)]
+const WM_TRAY_UPDATE_TIP: u32 = 0x8002;
+#[cfg(windows)]
+const WM_TRAY_STOP: u32 = 0x8003;
+#[cfg(windows)]
+const WM_TRAY_WAKE_EXISTING: u32 = 0x8004;
+#[cfg(windows)]
+const WM_TRAY_MIN_BALLOON: u32 = 0x8005;
+
+#[cfg(windows)]
+struct TraySharedState {
+    ctx: egui::Context,
+    tx: Sender<TrayCmd>,
+    armed: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    taskbar_created_msg: u32,
+    hicon: usize,
+}
+
+#[cfg(windows)]
+static TRAY_STATE: OnceLock<TraySharedState> = OnceLock::new();
+
+/// If another RubberAV desktop instance is already running in the system tray, wakes its window
+/// and returns `true` so duplicate tray icons are never spawned.
+#[cfg(windows)]
+fn find_rubber_main_hwnd() -> windows_sys::Win32::Foundation::HWND {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let title_w = to_wide_str("RubberAV v1.4.0");
+    unsafe { FindWindowW(null(), title_w.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn hide_main_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    let h = find_rubber_main_hwnd();
+    if !h.is_null() {
+        unsafe { ShowWindow(h, SW_HIDE) };
+    }
+}
+
+#[cfg(windows)]
+fn show_main_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    let h = find_rubber_main_hwnd();
+    if !h.is_null() {
+        unsafe {
+            ShowWindow(h, SW_SHOW);
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_main_window() {}
+#[cfg(not(windows))]
+fn show_main_window() {}
+
+#[cfg(windows)]
+fn wake_existing_tray_instance() -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    let cls = to_wide_str(TRAY_CLASS_NAME);
+    let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
+    if !existing.is_null() {
+        unsafe { PostMessageW(existing, WM_TRAY_WAKE_EXISTING, 0, 0) };
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn wake_existing_tray_instance() -> bool {
+    false
+}
+
+struct TrayHost {
+    #[cfg(windows)]
+    hwnd: usize,
+    #[cfg(windows)]
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl TrayHost {
+    #[cfg(windows)]
+    fn start(
+        ctx: egui::Context,
+        tx: Sender<TrayCmd>,
+        armed: Arc<AtomicBool>,
+        quit: Arc<AtomicBool>,
+        show_startup_balloon: bool,
+    ) -> Option<Self> {
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<usize>>();
+        let handle = thread::Builder::new()
+            .name("rubber-tray-host".into())
+            .spawn(move || {
+                run_win32_tray_loop(ctx, tx, armed, quit, show_startup_balloon, ready_tx);
+            })
+            .ok()?;
+        let hwnd = ready_rx.recv_timeout(Duration::from_secs(3)).ok().flatten()?;
+        Some(Self { hwnd, thread: Some(handle) })
+    }
+
+    #[cfg(not(windows))]
+    fn start(
+        _ctx: egui::Context,
+        _tx: Sender<TrayCmd>,
+        _armed: Arc<AtomicBool>,
+        _quit: Arc<AtomicBool>,
+        _show_startup_balloon: bool,
+    ) -> Option<Self> {
+        None
+    }
+
+    fn refresh_tooltip(&self) {
+        #[cfg(windows)]
+        if self.hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.hwnd as _,
+                    WM_TRAY_UPDATE_TIP,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    fn show_minimized_balloon(&self) {
+        #[cfg(windows)]
+        if self.hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.hwnd as _,
+                    WM_TRAY_MIN_BALLOON,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        #[cfg(windows)]
+        {
+            if self.hwnd != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        self.hwnd as _,
+                        WM_TRAY_STOP,
+                        0,
+                        0,
+                    );
+                }
+                self.hwnd = 0;
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn load_embedded_tray_hicon() -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
+    if ICON_ICO_BYTES.len() < 22 {
+        return 0;
+    }
+    let count = u16::from_le_bytes([ICON_ICO_BYTES[4], ICON_ICO_BYTES[5]]) as usize;
+    // Prefer the 32x32 frame (index 1 in our 16/32/48/256 ICO) for sharp DPI tray rendering.
+    let mut chosen = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        if off + 16 > ICON_ICO_BYTES.len() {
+            break;
+        }
+        let w = ICON_ICO_BYTES[off];
+        let sz = u32::from_le_bytes(ICON_ICO_BYTES[off + 8..off + 12].try_into().unwrap()) as usize;
+        let ptr_off = u32::from_le_bytes(ICON_ICO_BYTES[off + 12..off + 16].try_into().unwrap()) as usize;
+        if ptr_off + sz <= ICON_ICO_BYTES.len() {
+            if w == 32 {
+                chosen = Some(&ICON_ICO_BYTES[ptr_off..ptr_off + sz]);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(&ICON_ICO_BYTES[ptr_off..ptr_off + sz]);
+            }
+        }
+    }
+    let Some(frame) = chosen else { return 0 };
+    let h = unsafe { CreateIconFromResourceEx(frame.as_ptr(), frame.len() as u32, 1, 0x0003_0000, 32, 32, 0) };
+    h as usize
+}
+
+#[cfg(windows)]
+fn copy_wide_trunc(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let cap = dst.len().saturating_sub(1);
+    for (slot, ch) in dst.iter_mut().zip(text.encode_utf16()).take(cap) {
+        *slot = ch;
+    }
+}
+
+#[cfg(windows)]
+fn build_nid(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    hicon: usize,
+    armed: bool,
+    balloon: Option<(&str, &str)>,
+) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NOTIFYICONDATAW,
+    };
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_CALLBACK;
+    nid.hIcon = hicon as _;
+    let tip = if armed {
+        "RubberAV v1.4.0 - Shield Armed"
+    } else {
+        "RubberAV v1.4.0 - Protection Standby"
+    };
+    copy_wide_trunc(&mut nid.szTip, tip);
+    if let Some((title, body)) = balloon {
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        copy_wide_trunc(&mut nid.szInfoTitle, title);
+        copy_wide_trunc(&mut nid.szInfo, body);
+    }
+    nid
+}
+
+#[cfg(windows)]
+fn run_win32_tray_loop(
+    ctx: egui::Context,
+    tx: Sender<TrayCmd>,
+    armed: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    show_startup_balloon: bool,
+    ready_tx: Sender<Option<usize>>,
+) {
+    use std::mem::zeroed;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, RegisterWindowMessageW,
+        TranslateMessage, MSG, WNDCLASSW,
+    };
+
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    let cls_w = to_wide_str(TRAY_CLASS_NAME);
+    let title_w = to_wide_str("RubberAV Tray");
+    let tb_w = to_wide_str("TaskbarCreated");
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(tb_w.as_ptr()) };
+    let hicon = load_embedded_tray_hicon();
+
+    let _ = TRAY_STATE.set(TraySharedState {
+        ctx,
+        tx,
+        armed: Arc::clone(&armed),
+        quit,
+        taskbar_created_msg,
+        hicon,
+    });
+
+    let mut wc: WNDCLASSW = unsafe { zeroed() };
+    wc.lpfnWndProc = Some(tray_wnd_proc);
+    wc.hInstance = hinst;
+    wc.lpszClassName = cls_w.as_ptr();
+    unsafe { RegisterClassW(&wc) };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            cls_w.as_ptr(),
+            title_w.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        let _ = ready_tx.send(None);
+        return;
+    }
+
+    let balloon = show_startup_balloon.then_some((
+        "RubberAV",
+        if armed.load(Ordering::Relaxed) {
+            "Real-time protection is active in the system tray. Click the shield icon to open."
+        } else {
+            "Running in the system tray. Click the shield icon to open."
+        },
+    ));
+    let nid = build_nid(hwnd, hicon, armed.load(Ordering::Relaxed), balloon);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    let _ = ready_tx.send(Some(hwnd as usize));
+
+    let mut msg: MSG = unsafe { zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::mem::zeroed;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        GetCursorPos, PostMessageW, PostQuitMessage, SetForegroundWindow, TrackPopupMenu,
+        MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
+        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    };
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<isize> {
+        let state = TRAY_STATE.get()?;
+        if msg == WM_TRAY_CALLBACK {
+            let ev = (lparam as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                let _ = state.tx.send(TrayCmd::Show);
+                show_main_window();
+                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                state.ctx.request_repaint();
+                return Some(0);
+            }
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                let menu = unsafe { CreatePopupMenu() };
+                if !menu.is_null() {
+                    let armed = state.armed.load(Ordering::Relaxed);
+                    let open_w = to_wide_str("Open RubberAV");
+                    let arm_w = to_wide_str(if armed { "Disarm Protection" } else { "Arm Protection" });
+                    let quit_w = to_wide_str("Quit RubberAV");
+                    unsafe {
+                        AppendMenuW(menu, MF_STRING, 1001, open_w.as_ptr());
+                        AppendMenuW(menu, MF_STRING, 1002, arm_w.as_ptr());
+                        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                        AppendMenuW(menu, MF_STRING, 1003, quit_w.as_ptr());
+                        SetForegroundWindow(hwnd);
+                        let mut pt: POINT = zeroed();
+                        GetCursorPos(&mut pt);
+                        let cmd = TrackPopupMenu(
+                            menu,
+                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            null(),
+                        );
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                        DestroyMenu(menu);
+                        match cmd {
+                            1001 => {
+                                let _ = state.tx.send(TrayCmd::Show);
+                                show_main_window();
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                state.ctx.request_repaint();
+                            }
+                            1002 => {
+                                let _ = state.tx.send(TrayCmd::ToggleArm);
+                                show_main_window();
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                state.ctx.request_repaint();
+                            }
+                            1003 => {
+                                state.quit.store(true, Ordering::SeqCst);
+                                let _ = state.tx.send(TrayCmd::Quit);
+                                let nid = build_nid(hwnd, state.hicon, armed, None);
+                                Shell_NotifyIconW(NIM_DELETE, &nid);
+                                state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                state.ctx.request_repaint();
+                                // Safety fallback if viewport is hidden and winit skips close pump.
+                                thread::spawn(|| {
+                                    thread::sleep(Duration::from_millis(600));
+                                    std::process::exit(0);
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Some(0);
+            }
+        } else if msg == WM_TRAY_WAKE_EXISTING {
+            let _ = state.tx.send(TrayCmd::Show);
+            show_main_window();
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            state.ctx.request_repaint();
+            return Some(0);
+        } else if msg == WM_TRAY_UPDATE_TIP {
+            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+            return Some(0);
+        } else if msg == WM_TRAY_MIN_BALLOON {
+            let nid = build_nid(
+                hwnd,
+                state.hicon,
+                state.armed.load(Ordering::Relaxed),
+                Some(("RubberAV Minimized", "Still running in the system tray. Right-click the shield icon to quit.")),
+            );
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+            return Some(0);
+        } else if msg == WM_TRAY_STOP {
+            let nid = build_nid(hwnd, state.hicon, false, None);
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                if state.hicon != 0 {
+                    DestroyIcon(state.hicon as _);
+                }
+                DestroyWindow(hwnd);
+                PostQuitMessage(0);
+            }
+            return Some(0);
+        } else if msg == WM_QUERYENDSESSION {
+            state.quit.store(true, Ordering::SeqCst);
+            return Some(1);
+        } else if msg == WM_ENDSESSION {
+            let nid = build_nid(hwnd, state.hicon, false, None);
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+            state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(400));
+                std::process::exit(0);
+            });
+            return Some(0);
+        } else if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
+            unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            return Some(0);
+        }
+        None
+    }));
+
+    match res {
+        Ok(Some(v)) => v,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

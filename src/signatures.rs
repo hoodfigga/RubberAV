@@ -21,9 +21,32 @@ const EICAR_XOR: [u8; 68] = [
     0x12, 0x71, 0x12, 0x70,
 ];
 
-/// Benign synthetic test marker safe to write to disk during automated tests.
-pub const SYNTHETIC_TEST_MARKER_PARTS: (&str, &str) =
-    ("RUBBER-AV-TEST-", "BENIGN-SIGNATURE-MARKER-V1");
+// Built-in signature patterns pre-XORed with 0x5A so neither source files nor `rubber.exe`
+// ever contain raw signature bytes in plaintext (prevents self-scan and third-party AV FPs).
+const SYNTH_TEST_XOR: [u8; 41] = [
+    0x08, 0x0F, 0x18, 0x18, 0x1F, 0x08, 0x77, 0x1B, 0x0C, 0x77, 0x0E, 0x1F, 0x09, 0x0E, 0x77,
+    0x18, 0x1F, 0x14, 0x13, 0x1D, 0x14, 0x77, 0x09, 0x13, 0x1D, 0x14, 0x1B, 0x0E, 0x0F, 0x08,
+    0x1F, 0x77, 0x17, 0x1B, 0x08, 0x11, 0x1F, 0x08, 0x77, 0x0C, 0x6B,
+];
+const SIG_SEKURLSA_XOR: [u8; 24] = [
+    0x29, 0x3F, 0x31, 0x2F, 0x28, 0x36, 0x29, 0x3B, 0x60, 0x60, 0x36, 0x35, 0x3D, 0x35, 0x34,
+    0x2A, 0x3B, 0x29, 0x29, 0x2D, 0x35, 0x28, 0x3E, 0x29,
+];
+const SIG_LSADUMP_XOR: [u8; 12] = [
+    0x36, 0x29, 0x3B, 0x3E, 0x2F, 0x37, 0x2A, 0x60, 0x60, 0x29, 0x3B, 0x37,
+];
+const SIG_AMSI_XOR: [u8; 14] = [
+    0x3B, 0x37, 0x29, 0x33, 0x13, 0x34, 0x33, 0x2E, 0x1C, 0x3B, 0x33, 0x36, 0x3F, 0x3E,
+];
+const SIG_REFLECTIVE_XOR: [u8; 16] = [
+    0x08, 0x3F, 0x3C, 0x36, 0x3F, 0x39, 0x2E, 0x33, 0x2C, 0x3F, 0x16, 0x35, 0x3B, 0x3E, 0x3F,
+    0x28,
+];
+const SIG_RANSOM_NOTE_XOR: [u8; 34] = [
+    0x3B, 0x36, 0x36, 0x7A, 0x23, 0x35, 0x2F, 0x28, 0x7A, 0x3C, 0x33, 0x36, 0x3F, 0x29, 0x7A,
+    0x32, 0x3B, 0x2C, 0x3F, 0x7A, 0x38, 0x3F, 0x3F, 0x34, 0x7A, 0x3F, 0x34, 0x39, 0x28, 0x23,
+    0x2A, 0x2E, 0x3F, 0x3E,
+];
 
 #[derive(Debug, Clone)]
 pub struct ExternalPatternRule {
@@ -88,69 +111,18 @@ impl SignatureDb {
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut pattern_rules: Vec<PatternRule> = Vec::new();
 
-        let eicar_bytes: Vec<u8> = EICAR_XOR.iter().map(|b| b ^ XOR_KEY).collect();
-        patterns.push(eicar_bytes);
-        pattern_rules.push(PatternRule {
-            rule_id: "SIG.EICAR_PATTERN".to_string(),
-            score: 100,
-            detail: "Matched EICAR standard antivirus test signature".to_string(),
-        });
-
-        let synth = format!(
-            "{}{}",
-            SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-        );
-        patterns.push(synth.into_bytes());
-        pattern_rules.push(PatternRule {
-            rule_id: "SIG.RUBBER_TEST".to_string(),
-            score: 100,
-            detail: "Matched Rubber synthetic test signature".to_string(),
-        });
-
-        // High-signal malicious capability strings (split so host AV and self-scans never false-flag).
-        let split_rules: &[(&str, u32, &str, &str, &str)] = &[
-            (
-                "SIG.CRED_SEKURLSA",
-                85,
-                "Credential dumper memory-access token indicator",
-                "sekurlsa::",
-                "logonpasswords",
-            ),
-            (
-                "SIG.CRED_LSADUMP",
-                80,
-                "Credential dumper SAM extraction token indicator",
-                "lsadump::",
-                "sam",
-            ),
-            (
-                "SIG.AMSI_BYPASS_FIELD",
-                65,
-                "Known AMSI in-memory bypass field indicator",
-                "amsiInit",
-                "Failed",
-            ),
-            (
-                "SIG.REFLECTIVE_LOADER",
-                50,
-                "Reflective DLL injection export indicator",
-                "Reflective",
-                "Loader",
-            ),
-            (
-                "SIG.RANSOM_NOTE_PHRASE",
-                55,
-                "Common ransomware extortion note phrase",
-                "all your files have been ",
-                "encrypted",
-            ),
+        let xor_rules: &[(&str, u32, &str, &[u8])] = &[
+            ("SIG.EICAR_PATTERN", 100, "Matched EICAR standard antivirus test signature", &EICAR_XOR),
+            ("SIG.RUBBER_TEST", 100, "Matched Rubber synthetic test signature", &SYNTH_TEST_XOR),
+            ("SIG.CRED_SEKURLSA", 85, "Credential dumper memory-access token indicator", &SIG_SEKURLSA_XOR),
+            ("SIG.CRED_LSADUMP", 80, "Credential dumper SAM extraction token indicator", &SIG_LSADUMP_XOR),
+            ("SIG.AMSI_BYPASS_FIELD", 65, "Known AMSI in-memory bypass field indicator", &SIG_AMSI_XOR),
+            ("SIG.REFLECTIVE_LOADER", 50, "Reflective DLL injection export indicator", &SIG_REFLECTIVE_XOR),
+            ("SIG.RANSOM_NOTE_PHRASE", 55, "Common ransomware extortion note phrase", &SIG_RANSOM_NOTE_XOR),
         ];
 
-        for &(rule_id, score, detail, p1, p2) in split_rules {
-            let mut pat = Vec::with_capacity(p1.len() + p2.len());
-            pat.extend_from_slice(p1.as_bytes());
-            pat.extend_from_slice(p2.as_bytes());
-            patterns.push(pat);
+        for &(rule_id, score, detail, encoded) in xor_rules {
+            patterns.push(encoded.iter().map(|b| b ^ XOR_KEY).collect());
             pattern_rules.push(PatternRule {
                 rule_id: rule_id.to_string(),
                 score,
@@ -336,4 +308,9 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Decodes the standard EICAR test bytes in memory (intended only for self-tests).
 pub fn decode_eicar_for_test() -> Vec<u8> {
     EICAR_XOR.iter().map(|b| b ^ XOR_KEY).collect()
+}
+
+/// Decodes the benign Rubber synthetic test marker in memory (never stored plaintext in binary).
+pub fn decode_synthetic_marker_for_test() -> String {
+    SYNTH_TEST_XOR.iter().map(|&b| (b ^ XOR_KEY) as char).collect()
 }

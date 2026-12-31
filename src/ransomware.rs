@@ -619,9 +619,19 @@ where
     let mut rename_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut suspected_ransom_files: HashSet<PathBuf> = HashSet::new();
     let mut last_rollback = Instant::now() - Duration::from_secs(60);
+    let mut followup_rollback_at: Option<Instant> = None;
     let mut recently_restored: HashMap<String, Instant> = HashMap::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if let Some(due) = followup_rollback_at
+            && Instant::now() >= due
+        {
+            followup_rollback_at = None;
+            let (extra_restored, _) =
+                perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored);
+            suspected_ransom_files.clear();
+            stats.files_restored += extra_restored.len() as u64;
+        }
         let ev = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(e) => e,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -690,6 +700,9 @@ where
                 stats.alerts_triggered += 1;
                 stats.files_restored += restored.len() as u64;
                 last_rollback = Instant::now();
+                if cfg.auto_rollback {
+                    followup_rollback_at = Some(Instant::now() + Duration::from_millis(600));
+                }
                 suspected_ransom_files.clear();
 
                 on_alert(RansomwareAlert {
@@ -786,6 +799,9 @@ where
             };
             suspected_ransom_files.clear();
             last_rollback = Instant::now();
+            if cfg.auto_rollback {
+                followup_rollback_at = Some(Instant::now() + Duration::from_millis(600));
+            }
             stats.alerts_triggered += 1;
             stats.files_restored += restored.len() as u64;
             on_alert(RansomwareAlert {

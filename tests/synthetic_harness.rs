@@ -10,7 +10,9 @@ use common::{
 use rubber::behavior::is_protected_process;
 use rubber::hardening::is_dpapi_sealed;
 use rubber::ransomware::CANARY_NAMES;
-use rubber::signatures::{decode_eicar_for_test, hex_encode, sha256_bytes, SYNTHETIC_TEST_MARKER_PARTS};
+use rubber::signatures::{
+    decode_eicar_for_test, decode_synthetic_marker_for_test, hex_encode, sha256_bytes,
+};
 use rubber::{
     audit_scheduled_tasks, dpapi_protect, dpapi_unprotect, evaluate_connection,
     evaluate_persistence_entry, evaluate_powershell_scriptblock, evaluate_process,
@@ -142,10 +144,7 @@ fn scans_nested_archives_and_stops_zip_bombs_safely() {
     let engine = ScanEngine::new();
     let cfg = ScanConfig::default();
 
-    let marker = format!(
-        "prefix-{}{}-suffix",
-        SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-    );
+    let marker = format!("prefix-{}-suffix", decode_synthetic_marker_for_test());
     let inner = build_zip_with_entries(&[("payload.txt", marker.as_bytes())]);
     let outer = build_zip_with_entries(&[("nested.zip", &inner)]);
 
@@ -167,10 +166,7 @@ fn parallel_directory_scan_and_streaming_large_file_path() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("sub")).expect("create temp test dir");
 
-    let marker = format!(
-        "{}{}",
-        SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-    );
+    let marker = decode_synthetic_marker_for_test();
     fs::write(tmp.join("clean.txt"), b"clean document").unwrap();
     fs::write(tmp.join("sub").join("marker.bin"), marker.as_bytes()).unwrap();
     fs::write(tmp.join("sub").join("packed.exe"), build_packed_rwx_pe64()).unwrap();
@@ -212,10 +208,7 @@ fn ntfs_cache_hits_and_invalidates_only_modified_files() {
     let cache_path = std::env::temp_dir().join(format!("rubber_cache_db_{}.redb", std::process::id()));
     let _ = fs::remove_file(&cache_path);
 
-    let marker = format!(
-        "{}{}",
-        SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-    );
+    let marker = decode_synthetic_marker_for_test();
     fs::write(&clean_path, b"unchanged content").unwrap();
     fs::write(&threat_path, marker.as_bytes()).unwrap();
 
@@ -296,10 +289,7 @@ fn quarantine_encrypts_at_rest_detects_tampering_and_restores_with_exclusion() {
     let cache_path = base.join("cache.redb");
     fs::create_dir_all(&target_dir).unwrap();
 
-    let payload = format!(
-        "sensitive-sample-{}{}",
-        SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-    );
+    let payload = format!("sensitive-sample-{}", decode_synthetic_marker_for_test());
     let threat_file = target_dir.join("suspect.bin");
     fs::write(&threat_file, payload.as_bytes()).unwrap();
 
@@ -365,7 +355,7 @@ fn quarantine_purge_expired_removes_old_entries_and_blobs() {
     fs::create_dir_all(&base).unwrap();
 
     let f = base.join("old_threat.bin");
-    let marker = format!("{}{}", SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1);
+    let marker = decode_synthetic_marker_for_test();
     fs::write(&f, marker.as_bytes()).unwrap();
 
     let engine = ScanEngine::new();
@@ -407,7 +397,7 @@ fn exclusions_enforce_guardrails_and_prefix_boundaries() {
     store.add_path(&safe_dir, "dev fixture").expect("valid exclusion");
     let snap = store.snapshot().unwrap();
 
-    let marker = format!("{}{}", SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1);
+    let marker = decode_synthetic_marker_for_test();
     let in_safe = safe_dir.join("test.bin");
     let in_sibling = sibling_dir.join("test.bin");
     fs::write(&in_safe, marker.as_bytes()).unwrap();
@@ -467,10 +457,7 @@ fn realtime_shield_detects_drop_rename_and_auto_quarantines() {
     )
     .expect("start real-time shield");
 
-    let marker = format!(
-        "{}{}",
-        SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1
-    );
+    let marker = decode_synthetic_marker_for_test();
 
     // 1. Drop a clean file inside a nested subdirectory.
     let clean_path = sub_dir.join("hello.txt");
@@ -842,7 +829,7 @@ fn dashboard_serves_ui_enforces_csrf_and_scans_via_api() {
     let drop_dir = base.join("drop");
     fs::create_dir_all(&drop_dir).unwrap();
 
-    let marker = format!("{}{}", SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1);
+    let marker = decode_synthetic_marker_for_test();
     let sample = drop_dir.join("sample.bin");
     fs::write(&sample, marker.as_bytes()).unwrap();
 
@@ -1215,7 +1202,7 @@ fn ntfs_motw_hidden_ads_and_source_fp_exemption() {
     {
         let carrier = base.join("notes.txt");
         fs::write(&carrier, b"completely benign visible text file").unwrap();
-        let marker = format!("{}{}", SYNTHETIC_TEST_MARKER_PARTS.0, SYNTHETIC_TEST_MARKER_PARTS.1);
+        let marker = decode_synthetic_marker_for_test();
         let mut hidden_ads = carrier.as_os_str().to_os_string();
         hidden_ads.push(":secret_payload.bin");
         fs::write(&hidden_ads, marker.as_bytes()).unwrap();

@@ -108,8 +108,10 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, CreateServiceW, OpenSCManagerW, SC_MANAGER_CREATE_SERVICE,
-        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, SERVICE_WIN32_OWN_PROCESS,
+        ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, OpenSCManagerW,
+        SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
+        SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_WIN32_OWN_PROCESS,
     };
 
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE) };
@@ -149,7 +151,25 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
         return Err(format!("CreateServiceW failed (Win32 error {err})"));
     }
 
+    // Configure SCM automatic crash-recovery restart (1s delay) for self-healing resilience.
+    let mut actions = [
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 1000 },
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 2000 },
+        SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+    ];
+    let failure_cfg = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86_400,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
     unsafe {
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            (&failure_cfg as *const SERVICE_FAILURE_ACTIONSW).cast(),
+        );
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }

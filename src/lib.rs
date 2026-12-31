@@ -48,8 +48,8 @@ pub use etw::{
 };
 pub use exclusions::{ExclusionList, ExclusionSnapshot, ExclusionStore};
 pub use hardening::{
-    dpapi_protect, dpapi_unprotect, harden_directory_acl, verify_or_seal_binary_integrity,
-    IntegrityStatus,
+    dpapi_protect, dpapi_unprotect, enable_process_self_protection, harden_directory_acl,
+    verify_or_seal_binary_integrity, IntegrityStatus, SelfProtectionStatus,
 };
 pub use memscan::{
     count_unshared_valid_pages, evaluate_private_exec_region, scan_process_memory, MemoryAlert,

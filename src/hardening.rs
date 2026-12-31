@@ -285,3 +285,172 @@ pub fn verify_or_seal_binary_integrity(
     write_atomic_safe(manifest_path, &sealed, "manifest", false)?;
     Ok(IntegrityStatus::Initialized { sha256: actual_hex })
 }
+
+/// Summary of active user-mode process self-protection defenses.
+#[derive(Debug, Clone)]
+pub struct SelfProtectionStatus {
+    pub process_dacl_hardened: bool,
+    pub mitigations_applied: usize,
+    pub note: String,
+}
+
+/// Applies user-mode anti-tampering self-protection to the running RubberAV process:
+/// 1. Replaces the process DACL via `SetSecurityInfo(SE_KERNEL_OBJECT)` so same-user and standard-user
+///    processes receive `ERROR_ACCESS_DENIED` on `PROCESS_TERMINATE`, `PROCESS_VM_WRITE`,
+///    `PROCESS_SUSPEND_RESUME`, `PROCESS_CREATE_THREAD`, `WRITE_DAC`, and `WRITE_OWNER`, while
+///    preserving `NT AUTHORITY\SYSTEM` access for clean OS shutdown and query access for Task Manager.
+/// 2. Enables `SetProcessMitigationPolicy` extension-point disable (blocks `SetWindowsHookEx`/AppInit
+///    injection) and remote/low-IL image-load blocking.
+#[cfg(windows)]
+pub fn enable_process_self_protection() -> SelfProtectionStatus {
+    let dacl_res = harden_current_process_dacl();
+    let mitigations_applied = enable_process_mitigations();
+    match dacl_res {
+        Ok(()) => SelfProtectionStatus {
+            process_dacl_hardened: true,
+            mitigations_applied,
+            note: format!(
+                "Process DACL locked (blocks same-user kill/inject/suspend) + {mitigations_applied} OS mitigations"
+            ),
+        },
+        Err(e) => SelfProtectionStatus {
+            process_dacl_hardened: false,
+            mitigations_applied,
+            note: format!("DACL lock unavailable ({e}); {mitigations_applied} OS mitigations active"),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enable_process_self_protection() -> SelfProtectionStatus {
+    SelfProtectionStatus {
+        process_dacl_hardened: false,
+        mitigations_applied: 0,
+        note: "Windows-only self-protection".to_string(),
+    }
+}
+
+#[cfg(windows)]
+pub fn harden_current_process_dacl() -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, FALSE, TRUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let user_sid = current_user_sid_string()?;
+    // Explicit DENY to current user SID: TERMINATE|CREATE_THREAD|VM_OP|VM_WRITE|SET_INFO|SUSPEND_RESUME|WRITE_DAC|WRITE_OWNER (0x000C0A2B).
+    // ALLOW Full Control to SYSTEM (clean OS shutdown), and QUERY_LIMITED|QUERY_INFO|SYNCHRONIZE (0x00101400) to user & Everyone.
+    let sddl = format!(
+        "D:P(D;;0x000C0A2B;;;{user_sid})(A;;GA;;;SY)(A;;0x00101400;;;{user_sid})(A;;0x00101400;;;WD)"
+    );
+    let wide_sddl = to_wide_str(&sddl);
+
+    let mut sd: *mut c_void = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == FALSE || sd.is_null() {
+        return Err("SDDL parse failed for process DACL".to_string());
+    }
+
+    let mut present = FALSE;
+    let mut defaulted = FALSE;
+    let mut dacl: *mut ACL = null_mut();
+    let got = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    if got == FALSE || present != TRUE || dacl.is_null() {
+        unsafe { LocalFree(sd) };
+        return Err("Failed extracting process DACL".to_string());
+    }
+
+    let status = unsafe {
+        SetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    unsafe { LocalFree(sd) };
+
+    if status != ERROR_SUCCESS {
+        return Err(format!("SetSecurityInfo(process) failed (Win32 error {status})"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn enable_process_mitigations() -> usize {
+    use windows_sys::Win32::System::Threading::{
+        ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+    };
+
+    let mut applied = 0usize;
+    // 1. Block SetWindowsHookEx / AppInit_DLLs injection into RubberAV (DisableExtensionPoints = bit 0).
+    let ext_flags: u32 = 1;
+    if unsafe {
+        SetProcessMitigationPolicy(
+            ProcessExtensionPointDisablePolicy,
+            (&ext_flags as *const u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    } != 0
+    {
+        applied += 1;
+    }
+
+    // 2. Block loading DLLs from remote UNC shares (bit 0) or Low Integrity folders (bit 1).
+    let img_flags: u32 = 0x3;
+    if unsafe {
+        SetProcessMitigationPolicy(
+            ProcessImageLoadPolicy,
+            (&img_flags as *const u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    } != 0
+    {
+        applied += 1;
+    }
+    applied
+}
+
+#[cfg(all(test, windows))]
+mod self_prot_tests {
+    use super::*;
+
+    #[test]
+    fn process_dacl_blocks_terminate_inject_and_suspend_while_allowing_query() {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_WRITE,
+        };
+
+        let pid = unsafe { GetCurrentProcessId() };
+        harden_current_process_dacl().expect("harden_current_process_dacl should succeed");
+
+        for right in [PROCESS_TERMINATE, PROCESS_VM_WRITE, PROCESS_SUSPEND_RESUME] {
+            let h = unsafe { OpenProcess(right, 0, pid) };
+            assert!(h.is_null(), "OpenProcess(0x{right:x}) must be denied after DACL hardening");
+            assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+        }
+
+        let q = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(!q.is_null(), "Query limited info must remain allowed for Task Manager/OS");
+        unsafe { CloseHandle(q) };
+    }
+}
