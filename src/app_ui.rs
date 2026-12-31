@@ -297,7 +297,6 @@ impl RubberApp {
             tray_tx,
             Arc::clone(&armed_flag),
             Arc::clone(&quit_flag),
-            !start_visible,
         );
         let scan_target = default_watch_paths()
             .into_iter()
@@ -2356,7 +2355,6 @@ impl TrayHost {
         tx: Sender<TrayCmd>,
         armed: Arc<AtomicBool>,
         quit: Arc<AtomicBool>,
-        show_startup_balloon: bool,
     ) -> Option<Self> {
         let secret = random_u64() as usize;
         let (ready_tx, ready_rx) = mpsc::channel::<Option<usize>>();
@@ -2364,7 +2362,7 @@ impl TrayHost {
             .name("rubber-tray-host".into())
             .spawn(move || {
                 let _ = harden_current_thread_dacl();
-                run_win32_tray_loop(ctx, tx, armed, quit, show_startup_balloon, secret, ready_tx);
+                run_win32_tray_loop(ctx, tx, armed, quit, secret, ready_tx);
             })
             .ok()?;
         let hwnd = ready_rx.recv_timeout(Duration::from_secs(3)).ok().flatten()?;
@@ -2372,7 +2370,7 @@ impl TrayHost {
     }
 
     #[cfg(not(windows))]
-    fn start(_: egui::Context, _: Sender<TrayCmd>, _: Arc<AtomicBool>, _: Arc<AtomicBool>, _: bool) -> Option<Self> {
+    fn start(_: egui::Context, _: Sender<TrayCmd>, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Option<Self> {
         None
     }
 
@@ -2452,12 +2450,9 @@ fn build_nid(
     hwnd: windows_sys::Win32::Foundation::HWND,
     hicon: usize,
     armed: bool,
-    balloon: Option<(&str, &str)>,
 ) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
     use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NOTIFYICONDATAW,
-    };
+    use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW};
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -2471,12 +2466,6 @@ fn build_nid(
         "RubberAV v1.4.0 - Protection Standby"
     };
     copy_wide_trunc(&mut nid.szTip, tip);
-    if let Some((title, body)) = balloon {
-        nid.uFlags |= NIF_INFO;
-        nid.dwInfoFlags = NIIF_INFO;
-        copy_wide_trunc(&mut nid.szInfoTitle, title);
-        copy_wide_trunc(&mut nid.szInfo, body);
-    }
     nid
 }
 
@@ -2486,7 +2475,6 @@ fn run_win32_tray_loop(
     tx: Sender<TrayCmd>,
     armed: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
-    show_startup_balloon: bool,
     secret: usize,
     ready_tx: Sender<Option<usize>>,
 ) {
@@ -2530,15 +2518,7 @@ fn run_win32_tray_loop(
         return;
     }
 
-    let balloon = show_startup_balloon.then_some((
-        "RubberAV",
-        if armed.load(Ordering::Relaxed) {
-            "Real-time protection is active in the system tray. Click the shield icon to open."
-        } else {
-            "Running in the system tray. Click the shield icon to open."
-        },
-    ));
-    let nid = build_nid(hwnd, hicon, armed.load(Ordering::Relaxed), balloon);
+    let nid = build_nid(hwnd, hicon, armed.load(Ordering::Relaxed));
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     let _ = ready_tx.send(Some(hwnd as usize));
 
@@ -2611,11 +2591,11 @@ unsafe extern "system" fn tray_wnd_proc(
             reveal_ui(state);
             return Some(0);
         } else if msg == WM_TRAY_UPDATE_TIP && wparam == state.secret {
-            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
+            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed));
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             return Some(0);
         } else if msg == WM_TRAY_STOP && wparam == state.secret {
-            let nid = build_nid(hwnd, state.hicon, false, None);
+            let nid = build_nid(hwnd, state.hicon, false);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if state.hicon != 0 {
@@ -2635,7 +2615,7 @@ unsafe extern "system" fn tray_wnd_proc(
             // Only honor genuine OS shutdown/restart; ignore spoofed same-user PostMessage(WM_ENDSESSION).
             if wparam != 0 && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
                 state.quit.store(true, Ordering::SeqCst);
-                let nid = build_nid(hwnd, state.hicon, false, None);
+                let nid = build_nid(hwnd, state.hicon, false);
                 unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
                 state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 thread::spawn(|| {
@@ -2645,7 +2625,7 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             return Some(0);
         } else if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
+            let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed));
             unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
             return Some(0);
         }
@@ -2672,7 +2652,7 @@ mod tray_self_prot_tests {
         let (tx, _rx) = mpsc::channel();
         let armed = Arc::new(AtomicBool::new(true));
         let quit = Arc::new(AtomicBool::new(false));
-        let tray = TrayHost::start(ctx, tx, armed, Arc::clone(&quit), false)
+        let tray = TrayHost::start(ctx, tx, armed, Arc::clone(&quit))
             .expect("TrayHost::start should create hidden tray window");
         let hwnd = tray.hwnd as windows_sys::Win32::Foundation::HWND;
 
