@@ -14,8 +14,8 @@ use crate::exclusions::{normalize_path_str, ExclusionStore};
 use crate::hardening::{dpapi_protect, dpapi_unprotect, is_dpapi_sealed};
 use crate::signatures::{hex_encode, sha256_bytes};
 use crate::util::{
-    ensure_safe_local_mutation_path, now_epoch_secs, path_matches_prefix, unique_temp_sibling,
-    write_atomic_safe, zeroize_bytes,
+    ct_eq, ensure_safe_local_mutation_path, now_epoch_secs, path_matches_prefix,
+    unique_temp_sibling, write_atomic_safe, zeroize_bytes,
 };
 use crate::verdict::Verdict;
 
@@ -76,6 +76,7 @@ impl Drop for QuarantineVault {
 
 impl QuarantineVault {
     pub fn open(dir: &Path) -> Result<Self, String> {
+        ensure_safe_local_mutation_path(dir)?;
         fs::create_dir_all(dir).map_err(|e| format!("Failed to create vault dir: {e}"))?;
 
         let key = load_or_create_master_key(&dir.join("vault.key"))?;
@@ -295,7 +296,7 @@ impl QuarantineVault {
             .decrypt(nonce, ciphertext)
             .map_err(|_| "Quarantine AEAD authentication failed (blob tampered or wrong key)".to_string())?;
         let actual_sha = sha256_bytes(&plaintext);
-        if &actual_sha != expected_sha256 {
+        if !ct_eq(&actual_sha, expected_sha256) {
             return Err("Decrypted payload SHA-256 mismatch".to_string());
         }
         Ok(plaintext)

@@ -110,8 +110,9 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, OpenSCManagerW,
         SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
-        SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL,
-        SERVICE_FAILURE_ACTIONSW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CREATE_SERVICE) };
@@ -164,12 +165,19 @@ pub fn install_service(exe_path: &Path) -> Result<(), String> {
         cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(),
     };
+    let failure_flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
     unsafe {
         let _ = ChangeServiceConfig2W(
             svc,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             (&failure_cfg as *const SERVICE_FAILURE_ACTIONSW).cast(),
         );
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            (&failure_flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast(),
+        );
+        let _ = crate::hardening::harden_service_handle_dacl(svc);
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }
@@ -343,6 +351,7 @@ where
     }
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let _ = crate::hardening::harden_current_thread_dacl();
         let name_w = to_wide(SERVICE_NAME);
         let h = unsafe { RegisterServiceCtrlHandlerExW(name_w.as_ptr(), Some(ctrl_handler), null_mut()) };
         if h.is_null() {

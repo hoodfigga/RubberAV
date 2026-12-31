@@ -12,8 +12,8 @@ use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
     detect_sysmon_status, enable_process_self_protection, evaluate_connection, evaluate_domain,
     evaluate_persistence_entry, evaluate_process, generate_rule_keypair, generate_sysmon_config_xml,
-    harden_directory_acl, install_service, launch_desktop_app, load_rules_dir,
-    query_lsass_run_as_ppl,
+    harden_all_process_threads, harden_directory_acl, install_service, launch_desktop_app,
+    load_rules_dir, query_lsass_run_as_ppl,
     query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
     snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
     start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
@@ -133,6 +133,16 @@ fn default_paths() -> AppPaths {
         manifest_path: data_dir.join("integrity.manifest"),
         data_dir,
     }
+}
+
+fn reject_unc_path(p: &Path) -> Result<(), CmdErr> {
+    if rubber::util::is_unc_or_device_path(p) {
+        return Err(CmdErr::Usage(format!(
+            "Refused UNC or Win32 device path '{}' (prevents NTLMv2 relay).",
+            p.display()
+        )));
+    }
+    Ok(())
 }
 
 fn next_str<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, CmdErr> {
@@ -395,6 +405,7 @@ fn run_service(args: &[String]) -> CmdResult {
                 .flatten();
             let beh_h = BehaviorMonitor::start(BehaviorConfig::default(), |_| {}).ok();
             let etw_h = start_etw_sensor(|_| {}).ok();
+            let _ = harden_all_process_threads();
             while !stop_flag.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -626,7 +637,11 @@ fn run_protect(args: &[String]) -> CmdResult {
 
     if watch_paths.is_empty() { watch_paths = default_watch_paths(); }
     if ransom_dirs.is_empty() { ransom_dirs = default_protected_user_dirs(); }
+    for p in watch_paths.iter().chain(ransom_dirs.iter()) {
+        reject_unc_path(p)?;
+    }
 
+    let _ = enable_process_self_protection();
     let _ = harden_directory_acl(&dp.data_dir);
     let (engine_raw, loaded_pack, _) = build_engine_with_rules(&rules_dir, pubkey_path.as_deref(), &dp.feed_db_path)?;
     let engine = Arc::new(engine_raw);
@@ -774,6 +789,7 @@ fn run_protect(args: &[String]) -> CmdResult {
         for d in &ransom_dirs { println!("  ransom-guard: {}", d.display()); }
     }
 
+    let _ = harden_all_process_threads();
     wait_for_ctrl_c();
     if let Some(h) = ui_handle { h.stop(); }
     if let Some(h) = etw_handle { h.stop(); }
@@ -795,8 +811,9 @@ fn run_ui(args: &[String]) -> CmdResult {
     let mut port: u16 = 17890;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--port" {
-            port = next_parse::<u16>(args, &mut i, "--port", "a valid TCP port (1-65535)")?;
+        match args[i].as_str() {
+            "--port" => port = next_parse::<u16>(args, &mut i, "--port", "a valid TCP port (1-65535)")?,
+            other => return Err(CmdErr::Usage(format!("Unknown flag '{other}'"))),
         }
         i += 1;
     }
@@ -914,57 +931,93 @@ fn run_doctor(args: &[String]) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
+struct ScanCommonOpts {
+    json: bool,
+    show_all: bool,
+    quarantine: bool,
+    use_cache: bool,
+    cache_path: PathBuf,
+    vault_dir: PathBuf,
+    exclusions_path: PathBuf,
+    rules_dir: PathBuf,
+    pubkey_path: Option<PathBuf>,
+    scan_cfg: ScanConfig,
+}
+
+impl ScanCommonOpts {
+    fn from_paths(dp: &AppPaths) -> Self {
+        Self {
+            json: false,
+            show_all: false,
+            quarantine: false,
+            use_cache: true,
+            cache_path: dp.cache_path.clone(),
+            vault_dir: dp.vault_dir.clone(),
+            exclusions_path: dp.exclusions_path.clone(),
+            rules_dir: dp.rules_dir.clone(),
+            pubkey_path: None,
+            scan_cfg: ScanConfig::default(),
+        }
+    }
+
+    fn try_parse(&mut self, args: &[String], i: &mut usize) -> Result<bool, CmdErr> {
+        match args[*i].as_str() {
+            "--json" => self.json = true,
+            "--all" => self.show_all = true,
+            "--quarantine" => self.quarantine = true,
+            "--no-archives" => self.scan_cfg.scan_archives = false,
+            "--no-cache" => self.use_cache = false,
+            "--no-verify" => self.scan_cfg.verify_signatures = false,
+            "--rules" => self.rules_dir = next_path(args, i, "--rules")?,
+            "--pubkey" => self.pubkey_path = Some(next_path(args, i, "--pubkey")?),
+            "--cache" => self.cache_path = next_path(args, i, "--cache")?,
+            "--vault" => self.vault_dir = next_path(args, i, "--vault")?,
+            "--exclusions" => self.exclusions_path = next_path(args, i, "--exclusions")?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 fn run_watch(args: &[String]) -> CmdResult {
     let dp = default_paths();
-    let (mut watch_paths, mut json_mode, mut show_all, mut auto_q, mut recursive, mut use_cache) =
-        (Vec::new(), false, false, false, true, true);
-    let mut debounce_ms: u64 = 150;
-    let (mut cache_path, mut vault_dir, mut exclusions_path, mut rules_dir) =
-        (dp.cache_path, dp.vault_dir, dp.exclusions_path, dp.rules_dir);
-    let mut pubkey_path = None;
-    let mut scan_cfg = ScanConfig::default();
+    let mut o = ScanCommonOpts::from_paths(&dp);
+    let (mut watch_paths, mut recursive, mut debounce_ms) = (Vec::new(), true, 150u64);
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--all" => show_all = true,
-            "--quarantine" => auto_q = true,
-            "--no-recursive" => recursive = false,
-            "--no-archives" => scan_cfg.scan_archives = false,
-            "--no-cache" => use_cache = false,
-            "--no-verify" => scan_cfg.verify_signatures = false,
-            "--rules" => rules_dir = next_path(args, &mut i, "--rules")?,
-            "--pubkey" => pubkey_path = Some(next_path(args, &mut i, "--pubkey")?),
-            "--debounce-ms" => debounce_ms = next_parse::<u64>(args, &mut i, "--debounce-ms", "a non-negative integer")?,
-            "--cache" => cache_path = next_path(args, &mut i, "--cache")?,
-            "--vault" => vault_dir = next_path(args, &mut i, "--vault")?,
-            "--exclusions" => exclusions_path = next_path(args, &mut i, "--exclusions")?,
-            f if f.starts_with('-') => return Err(CmdErr::Usage(format!("Unknown flag '{f}'"))),
-            p => watch_paths.push(PathBuf::from(p)),
+        if !o.try_parse(args, &mut i)? {
+            match args[i].as_str() {
+                "--no-recursive" => recursive = false,
+                "--debounce-ms" => debounce_ms = next_parse::<u64>(args, &mut i, "--debounce-ms", "a non-negative integer")?,
+                f if f.starts_with('-') => return Err(CmdErr::Usage(format!("Unknown flag '{f}'"))),
+                p => watch_paths.push(PathBuf::from(p)),
+            }
         }
         i += 1;
     }
 
     if watch_paths.is_empty() { watch_paths = default_watch_paths(); }
-    scan_cfg.exclusions = load_exclusions_snap(&exclusions_path);
-    let (engine_raw, _, _) = build_engine_with_rules(&rules_dir, pubkey_path.as_deref(), &dp.feed_db_path)?;
-    let cache = use_cache.then(|| ScanCache::open(&cache_path).ok().map(Arc::new)).flatten();
-    let vault = auto_q
-        .then(|| QuarantineVault::open(&vault_dir).map(Arc::new))
+    for p in &watch_paths { reject_unc_path(p)?; }
+    o.scan_cfg.exclusions = load_exclusions_snap(&o.exclusions_path);
+    let (engine_raw, _, _) = build_engine_with_rules(&o.rules_dir, o.pubkey_path.as_deref(), &dp.feed_db_path)?;
+    let cache = o.use_cache.then(|| ScanCache::open(&o.cache_path).ok().map(Arc::new)).flatten();
+    let vault = o.quarantine
+        .then(|| QuarantineVault::open(&o.vault_dir).map(Arc::new))
         .transpose()
         .map_err(|e| CmdErr::Usage(format!("Failed to open quarantine vault: {e}")))?;
 
-    let mut ignore_prefixes = vec![dp.data_dir, vault_dir];
-    if let Some(p) = cache_path.parent()
+    let mut ignore_prefixes = vec![dp.data_dir, o.vault_dir];
+    if let Some(p) = o.cache_path.parent()
         && !p.as_os_str().is_empty()
     {
         ignore_prefixes.push(p.to_path_buf());
     }
+    let (json_mode, show_all, auto_q) = (o.json, o.show_all, o.quarantine);
 
     let handle = RealtimeShield::start(
         Arc::new(engine_raw),
-        scan_cfg,
+        o.scan_cfg,
         WatchConfig {
             paths: watch_paths.clone(),
             recursive,
@@ -987,9 +1040,7 @@ fn run_watch(args: &[String]) -> CmdResult {
                             verdict.elapsed_us, verdict.path.display()
                         );
                         print_findings(&verdict.findings);
-                        if let Some(qid) = quarantined_id {
-                            println!("    -> AUTO-QUARANTINED (id={qid})");
-                        }
+                        if let Some(qid) = quarantined_id { println!("    -> AUTO-QUARANTINED (id={qid})"); }
                     }
                 }
             }
@@ -1120,30 +1171,18 @@ fn run_ps_audit(args: &[String]) -> CmdResult {
 
 fn run_scan(args: &[String]) -> CmdResult {
     let dp = default_paths();
-    let (mut target, mut pubkey_path) = (None, None);
-    let (mut json_mode, mut show_all, mut do_q, mut use_cache) = (false, false, false, true);
-    let (mut cache_path, mut vault_dir, mut exclusions_path, mut rules_dir) =
-        (dp.cache_path, dp.vault_dir, dp.exclusions_path, dp.rules_dir);
-    let mut cfg = ScanConfig::default();
+    let mut o = ScanCommonOpts::from_paths(&dp);
+    let mut target = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--all" => show_all = true,
-            "--quarantine" => do_q = true,
-            "--no-archives" => cfg.scan_archives = false,
-            "--no-cache" => use_cache = false,
-            "--no-verify" => cfg.verify_signatures = false,
-            "--rules" => rules_dir = next_path(args, &mut i, "--rules")?,
-            "--pubkey" => pubkey_path = Some(next_path(args, &mut i, "--pubkey")?),
-            "--cache" => cache_path = next_path(args, &mut i, "--cache")?,
-            "--vault" => vault_dir = next_path(args, &mut i, "--vault")?,
-            "--exclusions" => exclusions_path = next_path(args, &mut i, "--exclusions")?,
-            "--threads" => cfg.threads = next_parse::<usize>(args, &mut i, "--threads", "a positive integer")?.max(1),
-            "--max-depth" => cfg.max_archive_depth = next_parse::<usize>(args, &mut i, "--max-depth", "an integer")?,
-            f if f.starts_with('-') => return Err(CmdErr::Usage(format!("Unknown flag '{f}'"))),
-            p => target = Some(PathBuf::from(p)),
+        if !o.try_parse(args, &mut i)? {
+            match args[i].as_str() {
+                "--threads" => o.scan_cfg.threads = next_parse::<usize>(args, &mut i, "--threads", "a positive integer")?.max(1),
+                "--max-depth" => o.scan_cfg.max_archive_depth = next_parse::<usize>(args, &mut i, "--max-depth", "an integer")?,
+                f if f.starts_with('-') => return Err(CmdErr::Usage(format!("Unknown flag '{f}'"))),
+                p => target = Some(PathBuf::from(p)),
+            }
         }
         i += 1;
     }
@@ -1152,20 +1191,21 @@ fn run_scan(args: &[String]) -> CmdResult {
         print_usage();
         CmdErr::Usage("Missing target path.".into())
     })?;
+    reject_unc_path(&target)?;
     if !target.exists() {
         return Err(CmdErr::Usage(format!("Path not found: {}", target.display())));
     }
 
-    cfg.exclusions = load_exclusions_snap(&exclusions_path);
-    let (engine, _, _) = build_engine_with_rules(&rules_dir, pubkey_path.as_deref(), &dp.feed_db_path)?;
-    let cache = use_cache.then(|| ScanCache::open(&cache_path).ok()).flatten();
-    let vault = do_q
-        .then(|| QuarantineVault::open(&vault_dir))
+    o.scan_cfg.exclusions = load_exclusions_snap(&o.exclusions_path);
+    let (engine, _, _) = build_engine_with_rules(&o.rules_dir, o.pubkey_path.as_deref(), &dp.feed_db_path)?;
+    let cache = o.use_cache.then(|| ScanCache::open(&o.cache_path).ok()).flatten();
+    let vault = o.quarantine
+        .then(|| QuarantineVault::open(&o.vault_dir))
         .transpose()
         .map_err(|e| CmdErr::Usage(format!("Failed to open quarantine vault: {e}")))?;
 
     let started = Instant::now();
-    let (verdicts, errors) = engine.scan_path_cached(&target, &cfg, cache.as_ref());
+    let (verdicts, errors) = engine.scan_path_cached(&target, &o.scan_cfg, cache.as_ref());
     let total_elapsed = started.elapsed();
 
     let (mut clean, mut excluded, mut suspicious, mut malicious, mut quarantined, mut cache_hits, mut verified_sigs) =
@@ -1183,8 +1223,8 @@ fn run_scan(args: &[String]) -> CmdResult {
             Severity::Malicious => malicious += 1,
         }
 
-        if show_all || v.severity != Severity::Clean {
-            if json_mode {
+        if o.show_all || v.severity != Severity::Clean {
+            if o.json {
                 println!("{}", v.to_json());
             } else {
                 println!(
@@ -1203,25 +1243,21 @@ fn run_scan(args: &[String]) -> CmdResult {
             match qv.quarantine_file(&v.path, v) {
                 Ok(rec) => {
                     quarantined += 1;
-                    if !json_mode {
-                        println!("    -> QUARANTINED (id={}, sha256={})", rec.id, rec.sha256_hex());
-                    }
+                    if !o.json { println!("    -> QUARANTINED (id={}, sha256={})", rec.id, rec.sha256_hex()); }
                 }
                 Err(e) => eprintln!("    -> Quarantine failed for {}: {e}", v.path.display()),
             }
         }
     }
 
-    if !json_mode {
+    if !o.json {
         let mib = total_bytes as f64 / (1024.0 * 1024.0);
         let mbs = mib / total_elapsed.as_secs_f64().max(1e-6);
         println!(
             "\nSummary: {} files ({mib:.2} MiB) in {:.1} ms ({mbs:.1} MiB/s, {} threads) | Cache: {cache_hits}/{} | Verified PEs: {verified_sigs} | Clean: {clean} (Excluded: {excluded}), Suspicious: {suspicious}, Malicious: {malicious} (Quarantined: {quarantined}), Errors: {}",
-            verdicts.len(), total_elapsed.as_secs_f64() * 1000.0, cfg.threads, verdicts.len(), errors.len()
+            verdicts.len(), total_elapsed.as_secs_f64() * 1000.0, o.scan_cfg.threads, verdicts.len(), errors.len()
         );
-        for (p, err) in errors.iter().take(5) {
-            eprintln!("  [error] {}: {err}", p.display());
-        }
+        for (p, err) in errors.iter().take(5) { eprintln!("  [error] {}: {err}", p.display()); }
     }
     Ok(if malicious > 0 && quarantined < malicious { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }

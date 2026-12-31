@@ -474,168 +474,86 @@ fn evaluate_command_line(
     prefix: &str,
     out: &mut Vec<Finding>,
 ) {
+    let mut push = |id: &str, score: u32, detail: &str, mitre: Option<&str>| {
+        let mut f = Finding::new(id, Category::Behavior, score, format!("{prefix}{detail}"));
+        if let Some(m) = mitre {
+            f = f.with_mitre(m);
+        }
+        out.push(f);
+    };
+
     // 1. Ransomware shadow-copy / recovery destruction.
     let shadow_kill = (lower.contains("vssadmin") && lower.contains("delete") && lower.contains("shadow"))
         || (lower.contains("shadowcopy") && lower.contains("delete"))
         || (lower.contains("bcdedit") && lower.contains("recoveryenabled") && lower.contains("no"))
         || (lower.contains("wbadmin") && lower.contains("delete") && lower.contains("catalog"));
     if shadow_kill {
-        out.push(
-            Finding::new(
-                "BEH.SHADOWCOPY_DESTROY",
-                Category::Behavior,
-                80,
-                format!("{prefix}Command destroys Volume Shadow Copies or disables Windows recovery"),
-            )
-            .with_mitre("T1490"),
-        );
+        push("BEH.SHADOWCOPY_DESTROY", 80, "Command destroys Volume Shadow Copies or disables Windows recovery", Some("T1490"));
     }
 
     // 2. LSASS credential dumping via comsvcs.dll MiniDump or procdump.
-    let lsass_dump = (lower.contains("comsvcs") && lower.contains("minidump"))
-        || (lower.contains("procdump") && lower.contains("lsass"));
-    if lsass_dump {
-        out.push(
-            Finding::new(
-                "BEH.CRED_LSASS_DUMP",
-                Category::Behavior,
-                90,
-                format!("{prefix}Command attempts LSASS credential memory dump"),
-            )
-            .with_mitre("T1003.001"),
-        );
+    if (lower.contains("comsvcs") && lower.contains("minidump"))
+        || (lower.contains("procdump") && lower.contains("lsass"))
+    {
+        push("BEH.CRED_LSASS_DUMP", 90, "Command attempts LSASS credential memory dump", Some("T1003.001"));
     }
 
     // 3. LOLBin download & proxy execution.
     if (exe_lower == "certutil.exe" || lower.contains("certutil"))
-        && (lower.contains("-urlcache")
-            || lower.contains("/urlcache")
-            || lower.contains("-decode")
-            || lower.contains("/decode"))
+        && ["-urlcache", "/urlcache", "-decode", "/decode"].iter().any(|k| lower.contains(k))
     {
-        out.push(
-            Finding::new(
-                "BEH.LOLBIN_CERTUTIL",
-                Category::Behavior,
-                65,
-                format!("{prefix}certutil -urlcache / -decode payload staging"),
-            )
-            .with_mitre("T1105"),
-        );
+        push("BEH.LOLBIN_CERTUTIL", 65, "certutil -urlcache / -decode payload staging", Some("T1105"));
     }
-
     if (exe_lower == "mshta.exe" || lower.contains("mshta"))
-        && (lower.contains("http://")
-            || lower.contains("https://")
-            || lower.contains("javascript:")
-            || lower.contains("vbscript:"))
+        && ["http://", "https://", "javascript:", "vbscript:"].iter().any(|k| lower.contains(k))
     {
-        out.push(
-            Finding::new(
-                "BEH.LOLBIN_MSHTA",
-                Category::Behavior,
-                70,
-                format!("{prefix}mshta executing remote URL or inline script"),
-            )
-            .with_mitre("T1218.005"),
-        );
+        push("BEH.LOLBIN_MSHTA", 70, "mshta executing remote URL or inline script", Some("T1218.005"));
     }
-
     if (exe_lower == "regsvr32.exe" || lower.contains("regsvr32"))
         && lower.contains("scrobj.dll")
         && (lower.contains("http://") || lower.contains("https://"))
     {
-        out.push(
-            Finding::new(
-                "BEH.LOLBIN_REGSVR32",
-                Category::Behavior,
-                75,
-                format!("{prefix}regsvr32 Squiblydoo remote scriptlet execution"),
-            )
-            .with_mitre("T1218.010"),
-        );
+        push("BEH.LOLBIN_REGSVR32", 75, "regsvr32 Squiblydoo remote scriptlet execution", Some("T1218.010"));
     }
-
     if (exe_lower == "rundll32.exe" || lower.contains("rundll32"))
         && (lower.contains("javascript:") || lower.contains("mshtml,runhtmlapplication"))
     {
-        out.push(
-            Finding::new(
-                "BEH.LOLBIN_RUNDLL32_JS",
-                Category::Behavior,
-                75,
-                format!("{prefix}rundll32 inline JavaScript / RunHTMLApplication execution"),
-            )
-            .with_mitre("T1218.011"),
-        );
+        push("BEH.LOLBIN_RUNDLL32_JS", 75, "rundll32 inline JavaScript / RunHTMLApplication execution", Some("T1218.011"));
     }
-
     if (exe_lower == "bitsadmin.exe" || lower.contains("bitsadmin"))
         && lower.contains("/transfer")
         && (lower.contains("http://") || lower.contains("https://"))
     {
-        out.push(
-            Finding::new(
-                "BEH.LOLBIN_BITSADMIN",
-                Category::Behavior,
-                60,
-                format!("{prefix}bitsadmin /transfer remote file download"),
-            )
-            .with_mitre("T1197"),
-        );
+        push("BEH.LOLBIN_BITSADMIN", 60, "bitsadmin /transfer remote file download", Some("T1197"));
     }
 
     // 4. PowerShell download cradle (includes ClickFix `irm https://... | iex`).
-    let has_ps_exec = lower.contains("iex")
-        || lower.contains("invoke-expression")
-        || lower.contains("start-process");
-    let has_ps_dl = lower.contains("downloadstring")
-        || lower.contains("downloadfile")
-        || lower.contains("net.webclient")
-        || lower.contains("invoke-webrequest")
-        || lower.contains("invoke-restmethod")
+    let has_ps_exec = ["iex", "invoke-expression", "start-process"].iter().any(|k| lower.contains(k));
+    let has_ps_dl = ["downloadstring", "downloadfile", "net.webclient", "invoke-webrequest", "invoke-restmethod"]
+        .iter()
+        .any(|k| lower.contains(k))
         || (lower.contains("irm ") && (lower.contains("http://") || lower.contains("https://")));
     if has_ps_exec && has_ps_dl {
-        out.push(
-            Finding::new(
-                "BEH.PS_DOWNLOAD_CRADLE",
-                Category::Behavior,
-                65,
-                format!("{prefix}PowerShell download-and-execute cradle in command line"),
-            )
-            .with_mitre("T1059.001"),
-        );
+        push("BEH.PS_DOWNLOAD_CRADLE", 65, "PowerShell download-and-execute cradle in command line", Some("T1059.001"));
     }
 
-    // 5. Security / Defender tampering.
+    // 5. Security / Defender / RubberAV tampering & event-log clearing.
     let av_tamper = (lower.contains("set-mppreference") && lower.contains("disablerealtimemonitoring"))
         || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
-        || (lower.contains("amsiutils") && lower.contains("failed") && lower.contains("amsiinit"));
+        || (lower.contains("amsiutils") && lower.contains("failed") && lower.contains("amsiinit"))
+        || ((lower.contains("sc ") || lower.contains("sc.exe"))
+            && (lower.contains(" stop ") || lower.contains(" delete ") || lower.contains(" disabled"))
+            && lower.contains("rubberav"))
+        || (lower.contains("taskkill") && lower.contains("rubber.exe"))
+        || (lower.contains("wevtutil") && (lower.contains(" cl ") || lower.contains(" clear-log ")));
     if av_tamper {
-        out.push(
-            Finding::new(
-                "BEH.AV_TAMPER_CMD",
-                Category::Behavior,
-                75,
-                format!("{prefix}Command attempts to disable AV protection or bypass AMSI"),
-            )
-            .with_mitre("T1562.001"),
-        );
+        push("BEH.AV_TAMPER_CMD", 75, "Command attempts to disable AV protection, clear event logs, or bypass AMSI", Some("T1562.001"));
     }
 
     // 6. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
     let stealth_flags = [
-        "-enc",
-        "-encodedcommand",
-        " -ec ",
-        " -en ",
-        " -e ",
-        "-w hidden",
-        "-windowstyle hidden",
-        "-ep bypass",
-        "-executionpolicy bypass",
-        "-nop",
-        "-noprofile",
+        "-enc", "-encodedcommand", " -ec ", " -en ", " -e ",
+        "-w hidden", "-windowstyle hidden", "-ep bypass", "-executionpolicy bypass", "-nop", "-noprofile",
     ]
     .iter()
     .filter(|f| lower.contains(**f))
@@ -1038,6 +956,7 @@ impl BehaviorMonitor {
         let proc_thread = thread::Builder::new()
             .name("rubber-proc-monitor".to_string())
             .spawn(move || {
+                let _ = crate::hardening::harden_current_thread_dacl();
                 run_process_monitor(stop_proc, poll, auto_term, audit_existing, cb_proc, ready_tx)
             })
             .map_err(|e| format!("Failed to spawn process monitor: {e}"))?;
@@ -1053,7 +972,10 @@ impl BehaviorMonitor {
                 let sub = subkey.to_string();
                 let handle = thread::Builder::new()
                     .name("rubber-reg-watch".to_string())
-                    .spawn(move || watch_hkcu_run_key(&sub, stop_event, stop_r, cb_r))
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_hkcu_run_key(&sub, stop_event, stop_r, cb_r)
+                    })
                     .map_err(|e| format!("Failed to spawn registry monitor: {e}"))?;
                 reg_threads.push(handle);
             }

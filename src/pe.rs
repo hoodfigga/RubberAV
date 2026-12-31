@@ -521,8 +521,8 @@ pub fn md5_hex(input: &[u8]) -> String {
     let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
     for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for i in 0..16 {
-            m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        for (dst, word) in m.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(*word);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {

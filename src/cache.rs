@@ -8,7 +8,7 @@ use redb::{Database, ReadTransaction, ReadableTableMetadata, TableDefinition};
 
 use crate::signatures::hex_encode;
 use crate::trust::{FileIdentity, TrustStatus};
-use crate::util::now_epoch_secs;
+use crate::util::{ensure_safe_local_mutation_path, now_epoch_secs};
 use crate::verdict::{Category, FileKind, Finding, Verdict};
 
 /// Bump whenever detection rules or scoring logic change to invalidate stale cached verdicts.
@@ -41,6 +41,7 @@ pub struct CacheReader {
 
 impl ScanCache {
     pub fn open(path: &Path) -> Result<Self, String> {
+        ensure_safe_local_mutation_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

@@ -28,8 +28,8 @@ use crate::etw::{
 };
 use crate::exclusions::{parse_sha256_hex, ExclusionList, ExclusionStore};
 use crate::hardening::{
-    enable_process_self_protection, harden_directory_acl, verify_or_seal_binary_integrity,
-    IntegrityStatus, SelfProtectionStatus,
+    enable_process_self_protection, harden_all_process_threads, harden_current_thread_dacl,
+    harden_directory_acl, verify_or_seal_binary_integrity, IntegrityStatus, SelfProtectionStatus,
 };
 use crate::memscan::{scan_process_memory, MemoryScanReport};
 use crate::network::{
@@ -47,7 +47,7 @@ use crate::rules::{
 };
 use crate::scanner::{ScanConfig, ScanEngine};
 use crate::service::query_service_status;
-use crate::util::is_unc_or_device_path;
+use crate::util::{is_unc_or_device_path, random_u64};
 #[cfg(windows)]
 use crate::util::{to_wide_str, wide_cstr_to_string};
 use crate::verdict::{Finding, Severity, Verdict};
@@ -180,6 +180,7 @@ pub fn launch_desktop_app(
     if wake_existing_tray_instance() {
         return Ok(());
     }
+    let _ = harden_directory_acl(&paths.data_dir);
     let self_prot = enable_process_self_protection();
     let icon = egui::IconData { rgba: ICON_64_RGBA.to_vec(), width: 64, height: 64 };
     let mut viewport = egui::ViewportBuilder::default()
@@ -362,14 +363,43 @@ impl RubberApp {
         };
         app.refresh_local_stores();
         app.spawn_doctor_refresh();
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(IntegrityStatus::Tampered { expected, actual }) =
+                verify_or_seal_binary_integrity(&exe, &app.paths.manifest_path)
+        {
+            app.hub.push_event(
+                "integrity",
+                "MALICIOUS",
+                "Binary Integrity Mismatch".into(),
+                format!("Expected {}.. got {}..", short_hex(&expected, 12), short_hex(&actual, 12)),
+            );
+            app.set_toast(
+                "WARNING: RubberAV binary hash differs from sealed DPAPI manifest (rebuilt or tampered).",
+                true,
+            );
+        }
         if auto_arm {
             app.arm_protection();
         }
+        let _ = harden_all_process_threads();
         app
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy_scan
+            || self.busy_mem
+            || self.busy_ps
+            || self.busy_net
+            || self.busy_rules
+            || self.busy_feeds
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn with_exclusions<T>(&self, f: impl FnOnce(&ExclusionStore) -> Result<T, String>) -> Result<T, String> {
+        ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| f(&s))
     }
 
     fn refresh_local_stores(&mut self) {
@@ -380,7 +410,7 @@ impl RubberApp {
             self.backup_items = bv.list().unwrap_or_default();
         }
         if self.paths.exclusions_path.exists()
-            && let Ok(list) = ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.list())
+            && let Ok(list) = self.with_exclusions(ExclusionStore::list)
         {
             self.exclusions = list;
         }
@@ -393,7 +423,7 @@ impl RubberApp {
         let _ = harden_directory_acl(&self.paths.data_dir);
         let mut scan_cfg = ScanConfig::default();
         if self.paths.exclusions_path.exists()
-            && let Ok(snap) = ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.snapshot())
+            && let Ok(snap) = self.with_exclusions(ExclusionStore::snapshot)
         {
             scan_cfg.exclusions = snap;
         }
@@ -487,6 +517,7 @@ impl RubberApp {
         }
 
         self.shields = Some(ActiveShields { fs: fs_handle, beh: beh_handle, etw: etw_handle, rw: rw_handle, etw_note });
+        let _ = harden_all_process_threads();
         self.armed_flag.store(true, Ordering::Relaxed);
         if let Some(ref tray) = self.tray {
             tray.refresh_tooltip();
@@ -703,9 +734,9 @@ impl RubberApp {
                 .ok()
                 .and_then(|exe| verify_or_seal_binary_integrity(&exe, &paths.manifest_path).ok())
                 .map(|st| match st {
-                    IntegrityStatus::Initialized { sha256 } => format!("Initialized ({}..)", &sha256[..12]),
-                    IntegrityStatus::Verified { sha256 } => format!("Verified ({}..)", &sha256[..12]),
-                    IntegrityStatus::Tampered { actual, .. } => format!("Changed after rebuild ({}..)", &actual[..12]),
+                    IntegrityStatus::Initialized { sha256 } => format!("Initialized ({}..)", short_hex(&sha256, 12)),
+                    IntegrityStatus::Verified { sha256 } => format!("Verified ({}..)", short_hex(&sha256, 12)),
+                    IntegrityStatus::Tampered { actual, .. } => format!("Changed after rebuild ({}..)", short_hex(&actual, 12)),
                 })
                 .unwrap_or_else(|| "Unavailable".into());
             let tasks = audit_scheduled_tasks(&default_tasks_dir());
@@ -854,7 +885,7 @@ impl eframe::App for RubberApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             hide_main_window();
         }
-        if self.shields.is_some() || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules || self.busy_feeds {
+        if self.shields.is_some() || self.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -922,7 +953,7 @@ impl RubberApp {
                 if busy_button(ui, self.busy_feeds, "Update Feeds", "Updating...", false, 108.0).clicked() {
                     self.spawn_feed_update();
                 }
-                if self.busy_feeds || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules {
+                if self.is_busy() {
                     ui.spinner();
                 }
                 let feed_lbl = if self.feed_hash_count > 0 {
@@ -1365,10 +1396,10 @@ impl RubberApp {
         if let Some((sha, note)) = exclude_req
             && let Ok(digest) = parse_sha256_hex(&sha)
         {
-            match ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.add_hash(digest, &note)) {
+            match self.with_exclusions(|s| s.add_hash(digest, &note)) {
                 Ok(_) => {
                     self.refresh_local_stores();
-                    self.set_toast(format!("Excluded SHA-256 {}..", &sha[..16]), false);
+                    self.set_toast(format!("Excluded SHA-256 {}..", short_hex(&sha, 16)), false);
                 }
                 Err(e) => self.set_toast(format!("Exclusion failed: {e}"), true),
             }
@@ -1656,7 +1687,7 @@ impl RubberApp {
                                 if ui.small_button("Restore + Exclude").clicked() { restore_id = Some(rec.id.clone()); }
                             });
                         });
-                        ui.label(RichText::new(format!("ID: {}  |  Reason: {}  |  SHA-256: {}..", rec.id, rec.reason, &rec.sha256_hex()[..20])).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(format!("ID: {}  |  Reason: {}  |  SHA-256: {}..", rec.id, rec.reason, short_hex(&rec.sha256_hex(), 20))).size(11.0).color(TEXT_MUTED));
                     });
                 }
 
@@ -1788,7 +1819,7 @@ impl RubberApp {
                 ui.add(egui::TextEdit::singleline(&mut self.excl_path_input).desired_width(280.0).hint_text("Trusted directory path (drive roots rejected)"));
                 if secondary_button(ui, "Add Path").clicked() {
                     let p = PathBuf::from(self.excl_path_input.trim());
-                    match ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.add_path(&p, "Added via UI")) {
+                    match self.with_exclusions(|s| s.add_path(&p, "Added via UI")) {
                         Ok(_) => { self.excl_path_input.clear(); self.refresh_local_stores(); self.set_toast("Path exclusion added.", false); }
                         Err(e) => self.set_toast(e, true),
                     }
@@ -1796,7 +1827,7 @@ impl RubberApp {
                 ui.separator();
                 ui.add(egui::TextEdit::singleline(&mut self.excl_hash_input).desired_width(220.0).hint_text("64-char SHA-256 hash"));
                 if secondary_button(ui, "Add Hash").clicked() {
-                    match parse_sha256_hex(self.excl_hash_input.trim()).and_then(|d| ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.add_hash(d, "Added via UI"))) {
+                    match parse_sha256_hex(self.excl_hash_input.trim()).and_then(|d| self.with_exclusions(|s| s.add_hash(d, "Added via UI"))) {
                         Ok(_) => { self.excl_hash_input.clear(); self.refresh_local_stores(); self.set_toast("SHA-256 hash exclusion added.", false); }
                         Err(e) => self.set_toast(e, true),
                     }
@@ -1815,19 +1846,23 @@ impl RubberApp {
             for (h, note) in &self.exclusions.hashes {
                 ui.horizontal(|ui| {
                     badge(ui, "SHA256", SKY, SKY_SOFT);
-                    mono_label(ui, &format!("{}..  ({note})", &h[..20.min(h.len())]), 11.5, TEXT_PRIMARY);
+                    mono_label(ui, &format!("{}..  ({note})", short_hex(h, 20)), 11.5, TEXT_PRIMARY);
                     if ui.small_button("Remove").clicked() { remove_hash = Some(h.clone()); }
                 });
             }
             if let Some(p) = remove_path {
-                let _ = ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.remove_path(Path::new(&p)));
-                self.refresh_local_stores();
+                match self.with_exclusions(|s| s.remove_path(Path::new(&p))) {
+                    Ok(_) => { self.refresh_local_stores(); self.set_toast("Path exclusion removed.", false); }
+                    Err(e) => self.set_toast(format!("Remove failed: {e}"), true),
+                }
             }
             if let Some(h) = remove_hash
                 && let Ok(d) = parse_sha256_hex(&h)
             {
-                let _ = ExclusionStore::open(&self.paths.exclusions_path).and_then(|s| s.remove_hash(&d));
-                self.refresh_local_stores();
+                match self.with_exclusions(|s| s.remove_hash(&d)) {
+                    Ok(_) => { self.refresh_local_stores(); self.set_toast("Hash exclusion removed.", false); }
+                    Err(e) => self.set_toast(format!("Remove failed: {e}"), true),
+                }
             }
         });
     }
@@ -2059,54 +2094,46 @@ fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
-fn primary_button(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
-            .fill(bg)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(124.0, 34.0)),
-    );
-    if resp.hovered() {
+fn short_hex(s: &str, n: usize) -> &str {
+    s.get(..n).unwrap_or(s)
+}
+
+fn styled_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    enabled: bool,
+    bg: Color32,
+    fg: Color32,
+    primary: bool,
+    min_size: Vec2,
+) -> egui::Response {
+    let rt = if primary {
+        RichText::new(text).size(13.0).strong().color(fg)
+    } else {
+        RichText::new(text).size(12.5).color(fg)
+    };
+    let mut btn = egui::Button::new(rt).fill(bg).corner_radius(CornerRadius::same(8)).min_size(min_size);
+    if !primary {
+        btn = btn.stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
+    }
+    let resp = ui.add_enabled(enabled, btn);
+    if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
+    styled_button(ui, text, true, bg, fg, true, Vec2::new(124.0, 34.0))
 }
 
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(text).size(12.5).color(TEXT_PRIMARY))
-            .fill(BG_CARD_ALT)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(0.0, 32.0)),
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
+    styled_button(ui, text, true, BG_CARD_ALT, TEXT_PRIMARY, false, Vec2::new(0.0, 32.0))
 }
 
 fn busy_button(ui: &mut egui::Ui, busy: bool, label: &str, busy_label: &str, primary: bool, min_w: f32) -> egui::Response {
-    let txt = if busy { busy_label } else { label };
-    let mut btn = egui::Button::new(
-        if primary {
-            RichText::new(txt).size(13.0).strong().color(BG_CANVAS)
-        } else {
-            RichText::new(txt).size(12.5).color(TEXT_PRIMARY)
-        },
-    )
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(min_w, 32.0));
-    if primary {
-        btn = btn.fill(YELLOW);
-    } else {
-        btn = btn.fill(BG_CARD_ALT).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
-    }
-    let resp = ui.add_enabled(!busy, btn);
-    if resp.hovered() && !busy {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
+    let (bg, fg) = if primary { (YELLOW, BG_CANVAS) } else { (BG_CARD_ALT, TEXT_PRIMARY) };
+    styled_button(ui, if busy { busy_label } else { label }, !busy, bg, fg, primary, Vec2::new(min_w, 32.0))
 }
 
 fn severity_colors(sev: &str) -> (Color32, Color32) {
@@ -2118,7 +2145,6 @@ fn severity_colors(sev: &str) -> (Color32, Color32) {
     }
 }
 
-/// Draws RubberAV's geometric split-shield emblem cleanly at any DPI using `egui::Painter`.
 /// Draws RubberAV's solid `#FDCF00` checkmark-shield emblem matching `assets/icon.png` at any DPI.
 fn draw_rubber_shield(painter: &egui::Painter, rect: Rect, armed: bool, pulse: f32, cut_bg: Color32) {
     let c = rect.center();
@@ -2242,6 +2268,7 @@ struct TraySharedState {
     quit: Arc<AtomicBool>,
     taskbar_created_msg: u32,
     hicon: usize,
+    secret: usize,
 }
 
 #[cfg(windows)]
@@ -2297,13 +2324,14 @@ fn show_main_window() {
 fn hide_main_window() {}
 #[cfg(not(windows))]
 fn show_main_window() {}
+#[cfg(not(windows))]
+fn wake_existing_tray_instance() -> bool { false }
 
 #[cfg(windows)]
 fn wake_existing_tray_instance() -> bool {
-    use std::ptr::null;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
     let cls = to_wide_str(TRAY_CLASS_NAME);
-    let existing = unsafe { FindWindowW(cls.as_ptr(), null()) };
+    let existing = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
     if !existing.is_null() {
         unsafe { PostMessageW(existing, WM_TRAY_WAKE_EXISTING, 0, 0) };
         true
@@ -2312,14 +2340,11 @@ fn wake_existing_tray_instance() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-fn wake_existing_tray_instance() -> bool {
-    false
-}
-
 struct TrayHost {
     #[cfg(windows)]
     hwnd: usize,
+    #[cfg(windows)]
+    secret: usize,
     #[cfg(windows)]
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -2333,56 +2358,43 @@ impl TrayHost {
         quit: Arc<AtomicBool>,
         show_startup_balloon: bool,
     ) -> Option<Self> {
+        let secret = random_u64() as usize;
         let (ready_tx, ready_rx) = mpsc::channel::<Option<usize>>();
         let handle = thread::Builder::new()
             .name("rubber-tray-host".into())
             .spawn(move || {
-                run_win32_tray_loop(ctx, tx, armed, quit, show_startup_balloon, ready_tx);
+                let _ = harden_current_thread_dacl();
+                run_win32_tray_loop(ctx, tx, armed, quit, show_startup_balloon, secret, ready_tx);
             })
             .ok()?;
         let hwnd = ready_rx.recv_timeout(Duration::from_secs(3)).ok().flatten()?;
-        Some(Self { hwnd, thread: Some(handle) })
+        Some(Self { hwnd, secret, thread: Some(handle) })
     }
 
     #[cfg(not(windows))]
-    fn start(
-        _ctx: egui::Context,
-        _tx: Sender<TrayCmd>,
-        _armed: Arc<AtomicBool>,
-        _quit: Arc<AtomicBool>,
-        _show_startup_balloon: bool,
-    ) -> Option<Self> {
+    fn start(_: egui::Context, _: Sender<TrayCmd>, _: Arc<AtomicBool>, _: Arc<AtomicBool>, _: bool) -> Option<Self> {
         None
+    }
+
+    #[cfg(windows)]
+    fn post_auth_msg(&self, msg: u32) {
+        if self.hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(self.hwnd as _, msg, self.secret, 0);
+            }
+        }
     }
 
     fn refresh_tooltip(&self) {
         #[cfg(windows)]
-        if self.hwnd != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    self.hwnd as _,
-                    WM_TRAY_UPDATE_TIP,
-                    0,
-                    0,
-                );
-            }
-        }
+        self.post_auth_msg(WM_TRAY_UPDATE_TIP);
     }
 
     fn stop(mut self) {
         #[cfg(windows)]
         {
-            if self.hwnd != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        self.hwnd as _,
-                        WM_TRAY_STOP,
-                        0,
-                        0,
-                    );
-                }
-                self.hwnd = 0;
-            }
+            self.post_auth_msg(WM_TRAY_STOP);
+            self.hwnd = 0;
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
@@ -2405,8 +2417,12 @@ fn load_embedded_tray_hicon() -> usize {
             break;
         }
         let w = ICON_ICO_BYTES[off];
-        let sz = u32::from_le_bytes(ICON_ICO_BYTES[off + 8..off + 12].try_into().unwrap()) as usize;
-        let ptr_off = u32::from_le_bytes(ICON_ICO_BYTES[off + 12..off + 16].try_into().unwrap()) as usize;
+        let Some(sz) = crate::util::read_u32_le(ICON_ICO_BYTES, off + 8).map(|v| v as usize) else {
+            break;
+        };
+        let Some(ptr_off) = crate::util::read_u32_le(ICON_ICO_BYTES, off + 12).map(|v| v as usize) else {
+            break;
+        };
         if ptr_off + sz <= ICON_ICO_BYTES.len() {
             if w == 32 {
                 chosen = Some(&ICON_ICO_BYTES[ptr_off..ptr_off + sz]);
@@ -2471,6 +2487,7 @@ fn run_win32_tray_loop(
     armed: Arc<AtomicBool>,
     quit: Arc<AtomicBool>,
     show_startup_balloon: bool,
+    secret: usize,
     ready_tx: Sender<Option<usize>>,
 ) {
     use std::mem::zeroed;
@@ -2496,6 +2513,7 @@ fn run_win32_tray_loop(
         quit,
         taskbar_created_msg,
         hicon,
+        secret,
     });
 
     let mut wc: WNDCLASSW = unsafe { zeroed() };
@@ -2505,20 +2523,7 @@ fn run_win32_tray_loop(
     unsafe { RegisterClassW(&wc) };
 
     let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            cls_w.as_ptr(),
-            title_w.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            null_mut(),
-            null_mut(),
-            hinst,
-            null(),
-        )
+        CreateWindowExW(0, cls_w.as_ptr(), title_w.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null())
     };
     if hwnd.is_null() {
         let _ = ready_tx.send(None);
@@ -2547,6 +2552,16 @@ fn run_win32_tray_loop(
 }
 
 #[cfg(windows)]
+fn reveal_ui(state: &TraySharedState) {
+    let _ = state.tx.send(TrayCmd::Show);
+    show_main_window();
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    state.ctx.request_repaint();
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
@@ -2559,9 +2574,10 @@ unsafe extern "system" fn tray_wnd_proc(
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        GetCursorPos, PostMessageW, PostQuitMessage, SetForegroundWindow, TrackPopupMenu,
-        MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
-        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+        GetCursorPos, GetSystemMetrics, PostMessageW, PostQuitMessage, SetForegroundWindow,
+        TrackPopupMenu, MF_STRING, SM_SHUTTINGDOWN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+        WM_QUERYENDSESSION, WM_RBUTTONUP,
     };
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<isize> {
@@ -2569,12 +2585,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if msg == WM_TRAY_CALLBACK {
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                let _ = state.tx.send(TrayCmd::Show);
-                show_main_window();
-                state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                state.ctx.request_repaint();
+                reveal_ui(state);
                 return Some(0);
             }
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
@@ -2586,42 +2597,24 @@ unsafe extern "system" fn tray_wnd_proc(
                         SetForegroundWindow(hwnd);
                         let mut pt: POINT = zeroed();
                         GetCursorPos(&mut pt);
-                        let cmd = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            null(),
-                        );
+                        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
                         PostMessageW(hwnd, WM_NULL, 0, 0);
                         DestroyMenu(menu);
                         if cmd == 1001 {
-                            let _ = state.tx.send(TrayCmd::Show);
-                            show_main_window();
-                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                            state.ctx.request_repaint();
+                            reveal_ui(state);
                         }
                     }
                 }
                 return Some(0);
             }
         } else if msg == WM_TRAY_WAKE_EXISTING {
-            let _ = state.tx.send(TrayCmd::Show);
-            show_main_window();
-            state.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            state.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            state.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            state.ctx.request_repaint();
+            reveal_ui(state);
             return Some(0);
-        } else if msg == WM_TRAY_UPDATE_TIP {
+        } else if msg == WM_TRAY_UPDATE_TIP && wparam == state.secret {
             let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             return Some(0);
-        } else if msg == WM_TRAY_STOP {
+        } else if msg == WM_TRAY_STOP && wparam == state.secret {
             let nid = build_nid(hwnd, state.hicon, false, None);
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -2632,17 +2625,24 @@ unsafe extern "system" fn tray_wnd_proc(
                 PostQuitMessage(0);
             }
             return Some(0);
+        } else if msg == WM_CLOSE {
+            // Swallow external WM_CLOSE against the hidden tray window so malware cannot kill the tray icon.
+            return Some(0);
         } else if msg == WM_QUERYENDSESSION {
-            state.quit.store(true, Ordering::SeqCst);
+            // Acknowledge OS query without arming quit_flag (defeats forged WM_QUERYENDSESSION + WM_CLOSE).
             return Some(1);
         } else if msg == WM_ENDSESSION {
-            let nid = build_nid(hwnd, state.hicon, false, None);
-            unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
-            state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(400));
-                std::process::exit(0);
-            });
+            // Only honor genuine OS shutdown/restart; ignore spoofed same-user PostMessage(WM_ENDSESSION).
+            if wparam != 0 && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
+                state.quit.store(true, Ordering::SeqCst);
+                let nid = build_nid(hwnd, state.hicon, false, None);
+                unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+                state.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(400));
+                    std::process::exit(0);
+                });
+            }
             return Some(0);
         } else if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
             let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
@@ -2655,5 +2655,41 @@ unsafe extern "system" fn tray_wnd_proc(
     match res {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tray_self_prot_tests {
+    use super::*;
+
+    #[test]
+    fn tray_rejects_spoofed_stop_close_and_endsession_messages() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, PostMessageW, SendMessageW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+
+        let ctx = egui::Context::default();
+        let (tx, _rx) = mpsc::channel();
+        let armed = Arc::new(AtomicBool::new(true));
+        let quit = Arc::new(AtomicBool::new(false));
+        let tray = TrayHost::start(ctx, tx, armed, Arc::clone(&quit), false)
+            .expect("TrayHost::start should create hidden tray window");
+        let hwnd = tray.hwnd as windows_sys::Win32::Foundation::HWND;
+
+        // 1. Spoofed WM_TRAY_STOP with wrong secret must be ignored.
+        unsafe { PostMessageW(hwnd, WM_TRAY_STOP, tray.secret.wrapping_add(1), 0) };
+        // 2. Spoofed WM_CLOSE must be swallowed.
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        // 3. Spoofed WM_QUERYENDSESSION must NOT arm quit_flag.
+        let _ = unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        // 4. Spoofed WM_ENDSESSION outside genuine OS shutdown (SM_SHUTTINGDOWN == 0) must be ignored.
+        let _ = unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
+        thread::sleep(Duration::from_millis(80));
+
+        assert!(!quit.load(Ordering::SeqCst), "Spoofed shutdown messages must not arm quit_flag");
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0, "Spoofed stop/close must not destroy tray HWND");
+
+        // Genuine in-process stop with CSPRNG secret cleans up cleanly.
+        tray.stop();
     }
 }

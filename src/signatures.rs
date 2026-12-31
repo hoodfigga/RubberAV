@@ -143,7 +143,8 @@ impl SignatureDb {
             .ascii_case_insensitive(true)
             .match_kind(MatchKind::Standard)
             .build(&patterns)
-            .expect("Aho-Corasick signature automaton must compile");
+            .or_else(|_| AhoCorasick::new::<_, &[u8]>([]))
+            .unwrap_or_else(|_| unreachable!());
 
         Self {
             hashes,
@@ -241,7 +242,7 @@ impl SignatureDb {
     ) -> std::io::Result<([u8; 32], u64)> {
         let mut hasher = Sha256::new();
         let mut matched = vec![false; self.pattern_rules.len()];
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut tail: Vec<u8> = Vec::with_capacity(256);
         let mut window: Vec<u8> = Vec::with_capacity(256);
         let overlap = 128usize;

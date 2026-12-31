@@ -63,8 +63,11 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
     if !looks_like_lnk(data) {
         return;
     }
-    let link_flags = u32::from_le_bytes(data[20..24].try_into().unwrap());
-    let show_cmd = u32::from_le_bytes(data[60..64].try_into().unwrap());
+    let (Some(link_flags), Some(show_cmd)) =
+        (crate::util::read_u32_le(data, 20), crate::util::read_u32_le(data, 60))
+    else {
+        return;
+    };
 
     let has_idlist = (link_flags & 0x0001) != 0;
     let has_link_info = (link_flags & 0x0002) != 0;
@@ -84,10 +87,9 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
         off = off.saturating_add(2).saturating_add(sz);
     }
     if has_link_info {
-        if off.checked_add(4).is_none_or(|e| e > data.len()) {
+        let Some(sz) = crate::util::read_u32_le(data, off).map(|v| v as usize) else {
             return;
-        }
-        let sz = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        };
         off = off.saturating_add(sz);
     }
 

@@ -556,7 +556,9 @@ fn pe_header_has_security_dir(head: &[u8]) -> bool {
     if head.len() < 0x40 || &head[0..2] != b"MZ" {
         return false;
     }
-    let pe_off = u32::from_le_bytes(head[0x3C..0x40].try_into().unwrap()) as usize;
+    let Some(pe_off) = crate::util::read_u32_le(head, 0x3C).map(|v| v as usize) else {
+        return false;
+    };
     let Some(opt_off) = pe_off.checked_add(24) else {
         return false;
     };
@@ -572,11 +574,7 @@ fn pe_header_has_security_dir(head: &[u8]) -> bool {
     let Some(dd_off) = opt_off.checked_add(dd_delta) else {
         return false;
     };
-    if dd_off.checked_add(40).is_none_or(|end| end > head.len()) {
-        return false;
-    }
-    let sec_sz = u32::from_le_bytes(head[dd_off + 36..dd_off + 40].try_into().unwrap());
-    sec_sz > 0
+    crate::util::read_u32_le(head, dd_off + 36).is_some_and(|sec_sz| sec_sz > 0)
 }
 
 fn classify_kind(path: &Path, head: &[u8], is_pe: bool) -> FileKind {
@@ -604,9 +602,8 @@ fn collect_files_iterative(root: &Path, files: &mut Vec<PathBuf>, errors: &mut V
             }
         };
         for entry in entries.flatten() {
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
+            let Ok(ft) = entry.file_type() else {
+                continue;
             };
             if ft.is_symlink() {
                 continue;

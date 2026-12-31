@@ -157,6 +157,7 @@ pub struct BackupVault {
 
 impl BackupVault {
     pub fn open(dir: &Path) -> Result<Self, String> {
+        ensure_safe_local_mutation_path(dir)?;
         let blobs_dir = dir.join("blobs");
         fs::create_dir_all(&blobs_dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
         let db = Database::create(dir.join("recovery.redb"))
@@ -182,9 +183,8 @@ impl BackupVault {
         if ensure_safe_local_mutation_path(path).is_err() {
             return Ok(None);
         }
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(None);
         };
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > max_file_bytes {
             return Ok(None);
@@ -508,6 +508,7 @@ impl RansomwareGuard {
             let h = thread::Builder::new()
                 .name("rubber-ransom-watch".to_string())
                 .spawn(move || {
+                    let _ = crate::hardening::harden_current_thread_dacl();
                     use windows_sys::Win32::Storage::FileSystem::{
                         FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
                         FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
@@ -517,7 +518,7 @@ impl RansomwareGuard {
                         true,
                         stop_event,
                         &stop_c,
-                        ready_tx,
+                        &ready_tx,
                         |action, full| {
                             let ev = match action {
                                 FILE_ACTION_ADDED => Some(FsRawEvent::Added(full)),
@@ -565,13 +566,14 @@ impl RansomwareGuard {
         let engine_thread = thread::Builder::new()
             .name("rubber-ransom-engine".to_string())
             .spawn(move || {
+                let _ = crate::hardening::harden_current_thread_dacl();
                 run_ransomware_engine(
-                    rx,
-                    stop_engine,
-                    cfg,
-                    vault_engine,
+                    &rx,
+                    &stop_engine,
+                    &cfg,
+                    &vault_engine,
                     initial_index,
-                    planted_set,
+                    &planted_set,
                     files_backed_up,
                     canaries_planted,
                     on_alert,
@@ -593,14 +595,21 @@ impl RansomwareGuard {
     }
 }
 
+fn read_bounded_head(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_ransomware_engine<F>(
-    rx: mpsc::Receiver<FsRawEvent>,
-    stop_flag: Arc<AtomicBool>,
-    cfg: RansomwareConfig,
-    vault: Arc<BackupVault>,
+    rx: &mpsc::Receiver<FsRawEvent>,
+    stop_flag: &AtomicBool,
+    cfg: &RansomwareConfig,
+    vault: &BackupVault,
     mut index: HashMap<String, BackupEntry>,
-    canaries: HashSet<String>,
+    canaries: &HashSet<String>,
     files_backed_up: u64,
     canaries_planted: u64,
     on_alert: F,
@@ -608,6 +617,8 @@ fn run_ransomware_engine<F>(
 where
     F: Fn(RansomwareAlert),
 {
+    const MAX_TRACKED_RANSOM_FILES: usize = 2048;
+    const MAX_ENTROPY_PROBE_BYTES: u64 = 1024 * 1024;
     let mut stats = RansomwareStats {
         files_backed_up,
         canaries_planted,
@@ -628,7 +639,7 @@ where
         {
             followup_rollback_at = None;
             let (extra_restored, _) =
-                perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored);
+                perform_rollback(vault, &suspected_ransom_files, &mut recently_restored);
             suspected_ransom_files.clear();
             stats.files_restored += extra_restored.len() as u64;
         }
@@ -639,20 +650,10 @@ where
         };
 
         let now = Instant::now();
-        // Prune stale window entries.
-        while entropy_hits
-            .front()
-            .map(|(t, _)| now.duration_since(*t) > cfg.burst_window)
-            .unwrap_or(false)
-        {
-            entropy_hits.pop_front();
-        }
-        while rename_hits
-            .front()
-            .map(|(t, _)| now.duration_since(*t) > cfg.burst_window)
-            .unwrap_or(false)
-        {
-            rename_hits.pop_front();
+        for q in [&mut entropy_hits, &mut rename_hits] {
+            while q.front().is_some_and(|(t, _)| now.duration_since(*t) > cfg.burst_window) {
+                q.pop_front();
+            }
         }
         recently_restored.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(2));
 
@@ -678,7 +679,7 @@ where
         if canaries.contains(&norm) {
             let tampered = match &ev {
                 FsRawEvent::Removed(_) | FsRawEvent::RenamedOld(_) => true,
-                FsRawEvent::Modified(_) | FsRawEvent::Added(_) => fs::read(&path)
+                FsRawEvent::Modified(_) | FsRawEvent::Added(_) => read_bounded_head(&path, 4096)
                     .map(|b| b != CANARY_PAYLOAD)
                     .unwrap_or(true),
                 FsRawEvent::RenamedNew(_) => false,
@@ -689,14 +690,13 @@ where
                 } else {
                     Vec::new()
                 };
-                // Re-plant canary cleanly after rollback.
                 let (restored, removed) = if cfg.auto_rollback {
-                    perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored)
+                    perform_rollback(vault, &suspected_ransom_files, &mut recently_restored)
                 } else {
                     (Vec::new(), Vec::new())
                 };
                 let _ = plant_canary_file(&path);
-                recently_restored.insert(norm.clone(), Instant::now());
+                recently_restored.insert(norm, Instant::now());
                 stats.alerts_triggered += 1;
                 stats.files_restored += restored.len() as u64;
                 last_rollback = Instant::now();
@@ -721,22 +721,20 @@ where
             }
         }
 
-        // 2. Suspicious Rename / Ransomware Extension Detection.
-        if let FsRawEvent::RenamedNew(ref new_p) = ev
-            && is_ransomware_extension(new_p) {
+        // 2. Suspicious Rename / Ransomware Extension Detection (bounded against flood DoS).
+        if let FsRawEvent::RenamedNew(ref new_p) | FsRawEvent::Added(ref new_p) = ev
+            && is_ransomware_extension(new_p)
+        {
+            if suspected_ransom_files.len() < MAX_TRACKED_RANSOM_FILES {
                 suspected_ransom_files.insert(new_p.clone());
-                rename_hits.push_back((now, new_p.clone()));
             }
-        if let FsRawEvent::Added(ref new_p) = ev
-            && is_ransomware_extension(new_p) {
-                suspected_ransom_files.insert(new_p.clone());
-                rename_hits.push_back((now, new_p.clone()));
-            }
+            rename_hits.push_back((now, new_p.clone()));
+        }
 
-        // 3. High-Entropy Overwrite & Structured-Magic-Corruption Detection on Backed-Up Documents.
+        // 3. High-Entropy Overwrite & Structured-Magic-Corruption Check (bounded 1 MiB read prevents OOM DoS).
         if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_))
             && let Some(baseline) = index.get(&norm)
-            && let Ok(bytes) = fs::read(&path)
+            && let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
             && !bytes.is_empty()
         {
             let new_ent = shannon_entropy(&bytes);
@@ -750,7 +748,7 @@ where
             } else if new_ent < 6.5
                 && let Ok(Some(updated)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
             {
-                index.insert(norm.clone(), updated);
+                index.insert(norm, updated);
             }
         }
 
@@ -793,7 +791,7 @@ where
         if let Some((rule_id, detail, affected)) = burst_hit {
             let frozen_pids = if cfg.freeze_offenders { freeze_locking_processes(&affected) } else { Vec::new() };
             let (restored, removed) = if cfg.auto_rollback {
-                perform_rollback(&vault, &suspected_ransom_files, &mut recently_restored)
+                perform_rollback(vault, &suspected_ransom_files, &mut recently_restored)
             } else {
                 (Vec::new(), Vec::new())
             };

@@ -353,22 +353,18 @@ pub fn verify_rules_file(rules_file: &Path, pub_key_path: &Path) -> Result<(), S
 fn load_verifying_key(pub_key_path: &Path) -> Result<VerifyingKey, String> {
     let raw = fs::read_to_string(pub_key_path)
         .map_err(|e| format!("Cannot read public key '{}': {e}", pub_key_path.display()))?;
-    let bytes = decode_hex_bytes(raw.trim())?;
-    if bytes.len() != 32 {
-        return Err("Public key must be 32 bytes (64 hex chars)".to_string());
-    }
-    let arr: [u8; 32] = bytes.try_into().unwrap();
+    let arr: [u8; 32] = decode_hex_bytes(raw.trim())?
+        .try_into()
+        .map_err(|_| "Public key must be 32 bytes (64 hex chars)".to_string())?;
     VerifyingKey::from_bytes(&arr).map_err(|_| "Invalid Ed25519 public key".to_string())
 }
 
 fn verify_bytes_with_key(data: &[u8], sig_path: &Path, vk: &VerifyingKey) -> Result<(), String> {
     let sig_hex = fs::read_to_string(sig_path)
         .map_err(|e| format!("Missing or unreadable signature '{}': {e}", sig_path.display()))?;
-    let sig_bytes = decode_hex_bytes(sig_hex.trim())?;
-    if sig_bytes.len() != 64 {
-        return Err("Ed25519 signature must be 64 bytes (128 hex chars)".to_string());
-    }
-    let sig_arr: [u8; 64] = sig_bytes.try_into().unwrap();
+    let sig_arr: [u8; 64] = decode_hex_bytes(sig_hex.trim())?
+        .try_into()
+        .map_err(|_| "Ed25519 signature must be 64 bytes (128 hex chars)".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
     vk.verify(data, &sig)
         .map_err(|_| format!("Ed25519 signature verification FAILED for '{}'", sig_path.display()))
@@ -618,14 +614,19 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
 }
 
 /// Minimal HTTPS GET over Windows' native WinHTTP TLS stack (zero external HTTP/TLS crates).
+/// Enforces TLS 1.2/1.3, blocks HTTPS-to-HTTP downgrade redirects, and redacts URL paths in errors
+/// so API keys in feed paths are never leaked to logs or UI toasts.
 #[cfg(windows)]
 fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
     use crate::util::to_wide_str;
 
@@ -650,7 +651,23 @@ fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     if h_sess.0.is_null() {
         return Err("WinHttpOpen failed".to_string());
     }
-    unsafe { WinHttpSetTimeouts(h_sess.0, 10_000, 10_000, 15_000, 25_000) };
+    unsafe {
+        WinHttpSetTimeouts(h_sess.0, 10_000, 10_000, 15_000, 25_000);
+        let tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        let _ = WinHttpSetOption(
+            h_sess.0,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            (&tls_flags as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            h_sess.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redir as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 
     let h_conn = Guard(unsafe { WinHttpConnect(h_sess.0, host_w.as_ptr(), port, 0) });
     if h_conn.0.is_null() {
@@ -669,13 +686,13 @@ fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         )
     });
     if h_req.0.is_null() {
-        return Err(format!("WinHttpOpenRequest failed for {url}"));
+        return Err(format!("WinHttpOpenRequest failed for {host}"));
     }
 
     if unsafe { WinHttpSendRequest(h_req.0, null(), 0, null(), 0, 0, 0) } == 0
         || unsafe { WinHttpReceiveResponse(h_req.0, null_mut()) } == 0
     {
-        return Err(format!("HTTPS request failed for {url}"));
+        return Err(format!("HTTPS request failed for {host}"));
     }
 
     let mut status_code = 0u32;
@@ -691,15 +708,15 @@ fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         )
     };
     if ok_st == 0 || status_code != 200 {
-        return Err(format!("HTTP {status_code} from {url}"));
+        return Err(format!("HTTP {status_code} from {host}"));
     }
 
     let mut out = Vec::new();
-    let mut chunk = [0u8; 16384];
+    let mut chunk = vec![0u8; 16384];
     loop {
         let mut avail = 0u32;
         if unsafe { WinHttpQueryDataAvailable(h_req.0, &mut avail) } == 0 {
-            return Err(format!("WinHttpQueryDataAvailable failed for {url}"));
+            return Err(format!("WinHttpQueryDataAvailable failed for {host}"));
         }
         if avail == 0 {
             break;
@@ -709,13 +726,13 @@ fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         if unsafe { WinHttpReadData(h_req.0, chunk.as_mut_ptr().cast(), to_read as u32, &mut got) }
             == 0
         {
-            return Err(format!("WinHttpReadData failed for {url}"));
+            return Err(format!("WinHttpReadData failed for {host}"));
         }
         if got == 0 {
             break;
         }
         if out.len().saturating_add(got as usize) > max_bytes {
-            return Err(format!("Feed exceeded {max_bytes}-byte safety cap: {url}"));
+            return Err(format!("Feed exceeded {max_bytes}-byte safety cap: {host}"));
         }
         out.extend_from_slice(&chunk[..got as usize]);
     }
@@ -735,6 +752,8 @@ pub fn update_open_threat_feeds(
     feed_db_path: &Path,
     abusech_key: Option<&str>,
 ) -> Result<FeedUpdateReport, String> {
+    crate::util::ensure_safe_local_mutation_path(rules_dir)?;
+    crate::util::ensure_safe_local_mutation_path(feed_db_path)?;
     fs::create_dir_all(rules_dir).map_err(|e| format!("Cannot create rules dir: {e}"))?;
     let mut rep = FeedUpdateReport::default();
 

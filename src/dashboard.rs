@@ -224,10 +224,22 @@ pub fn start_dashboard_with_stores(
     let thread = thread::Builder::new()
         .name("rubber-dashboard".to_string())
         .spawn(move || {
+            let _ = crate::hardening::harden_current_thread_dacl();
+            struct SlotGuard(Arc<AtomicUsize>);
+            impl Drop for SlotGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
             while !stop_srv.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if active_clients.load(Ordering::Relaxed) >= MAX_CONCURRENT_CLIENTS {
+                        if active_clients
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                (cur < MAX_CONCURRENT_CLIENTS).then_some(cur + 1)
+                            })
+                            .is_err()
+                        {
                             write_http(
                                 &mut stream,
                                 "503 Service Unavailable",
@@ -236,12 +248,11 @@ pub fn start_dashboard_with_stores(
                             );
                             continue;
                         }
+                        let guard = SlotGuard(Arc::clone(&active_clients));
                         let ctx_c = Arc::clone(&ctx);
-                        let active_c = Arc::clone(&active_clients);
-                        active_c.fetch_add(1, Ordering::Relaxed);
-                        let _ = thread::spawn(move || {
+                        let _ = thread::Builder::new().spawn(move || {
+                            let _slot = guard;
                             handle_client(stream, &ctx_c);
-                            active_c.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {

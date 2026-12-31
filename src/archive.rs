@@ -410,22 +410,16 @@ fn parse_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, lfh_off: &m
 }
 
 fn read_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
+    crate::util::read_u16_le(b, off).unwrap_or(0)
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    crate::util::read_u32_le(b, off).unwrap_or(0)
 }
 
 fn read_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
+    b.get(off..off.saturating_add(8))
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0)
 }

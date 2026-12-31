@@ -244,6 +244,26 @@ fn make_etw_alert(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn etw_rule_alert(
+    source: &'static str,
+    pid: u32,
+    subject: String,
+    preview: String,
+    rule_id: &str,
+    score: u32,
+    detail: &str,
+    mitre: &str,
+) -> BehaviorAlert {
+    make_etw_alert(
+        source,
+        pid,
+        subject,
+        preview,
+        Finding::new(rule_id, Category::Behavior, score, detail).with_mitre(mitre),
+    )
+}
+
 /// Evaluates normalized driverless ETW events across all 12 user-mode providers:
 /// PowerShell (4103/4104), WMI-Activity (11/23/5857/5858/5860/5861), BITS (3/16403),
 /// DotNETRuntime (143/151/152/155), DNS-Client (3008/3020), Backup (5/14/19/517/524),
@@ -263,19 +283,10 @@ pub fn evaluate_etw_event(
             let has_consumer = ["commandlineeventconsumer", "activescripteventconsumer", "powershell", "mshta"]
                 .iter()
                 .any(|k| lower.contains(k));
-            let score = if has_consumer { 85 } else { 55 };
-            Some(make_etw_alert(
-                "etw_wmi",
-                pid,
-                format!("WMI EventSubscription Persistence (pid={pid})"),
-                preview,
-                Finding::new(
-                    "ETW.WMI_PERMANENT_SUBSCRIPTION",
-                    Category::Behavior,
-                    score,
-                    "WMI permanent FilterToConsumerBinding created (fileless persistence)",
-                )
-                .with_mitre("T1546.003"),
+            Some(etw_rule_alert(
+                "etw_wmi", pid, format!("WMI EventSubscription Persistence (pid={pid})"), preview,
+                "ETW.WMI_PERMANENT_SUBSCRIPTION", if has_consumer { 85 } else { 55 },
+                "WMI permanent FilterToConsumerBinding created (fileless persistence)", "T1546.003",
             ))
         }
         ("wmi", 11 | 23 | 5857 | 5858 | 5860) => {
@@ -284,173 +295,80 @@ pub fn evaluate_etw_event(
                     && ["powershell", "cmd.exe", "mshta", "wscript", "rundll32", "certutil"]
                         .iter()
                         .any(|k| lower.contains(k)));
-            is_proc_create.then(|| {
-                make_etw_alert(
-                    "etw_wmi",
-                    pid,
-                    format!("WMI Process Creation / Method Exec (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.WMI_METHOD_EXEC",
-                        Category::Behavior,
-                        75,
-                        "WMI Win32_Process::Create or ExecMethod invoked shell/LOLBin",
-                    )
-                    .with_mitre("T1047"),
-                )
-            })
+            is_proc_create.then(|| etw_rule_alert(
+                "etw_wmi", pid, format!("WMI Process Creation / Method Exec (pid={pid})"), preview,
+                "ETW.WMI_METHOD_EXEC", 75,
+                "WMI Win32_Process::Create or ExecMethod invoked shell/LOLBin", "T1047",
+            ))
         }
-        ("bits", 3 | 16403) => {
-            let risky = [".exe", ".dll", ".ps1", ".hta", "\\temp\\", "\\users\\public\\"]
-                .iter()
-                .any(|k| lower.contains(k));
-            risky.then(|| {
-                make_etw_alert(
-                    "etw_bits",
-                    pid,
-                    format!("Suspicious BITS Transfer Job (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.BITS_EXECUTABLE_TRANSFER",
-                        Category::Behavior,
-                        65,
-                        "BITS client queued executable/script payload into high-risk directory",
-                    )
-                    .with_mitre("T1197"),
-                )
-            })
-        }
+        ("bits", 3 | 16403) => [".exe", ".dll", ".ps1", ".hta", "\\temp\\", "\\users\\public\\"]
+            .iter()
+            .any(|k| lower.contains(k))
+            .then(|| etw_rule_alert(
+                "etw_bits", pid, format!("Suspicious BITS Transfer Job (pid={pid})"), preview,
+                "ETW.BITS_EXECUTABLE_TRANSFER", 65,
+                "BITS client queued executable/script payload into high-risk directory", "T1197",
+            )),
         ("dotnet", 151 | 152 | 155) => {
-            let known_tool = [
+            if [
                 "rubeus", "seatbelt", "sharphound", "sharpkatz", "safetykatz", "mimikatz",
                 "donut", "covenant", "sharpdpapi", "sharpwmi", "certify", "whisker",
             ]
             .iter()
-            .any(|k| lower.contains(k));
-            if known_tool {
-                return Some(make_etw_alert(
-                    "etw_dotnet",
-                    pid,
-                    format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.DOTNET_OFFENSIVE_ASSEMBLY",
-                        Category::Behavior,
-                        85,
-                        "Known offensive C# assembly loaded into .NET runtime",
-                    )
-                    .with_mitre("T1620"),
+            .any(|k| lower.contains(k))
+            {
+                return Some(etw_rule_alert(
+                    "etw_dotnet", pid, format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"), preview,
+                    "ETW.DOTNET_OFFENSIVE_ASSEMBLY", 85,
+                    "Known offensive C# assembly loaded into .NET runtime", "T1620",
                 ));
             }
-            // Reflective/in-memory assembly load (Dynamic flag or empty/memory path + suspicious loader tokens).
             let reflective = (lower.contains("assemblyflags=0x") || lower.contains("dynamic"))
                 && ["amsi", "etweventwrite", "virtualalloc", "createremotethread", "powershell"]
                     .iter()
                     .any(|k| lower.contains(k));
-            reflective.then(|| {
-                make_etw_alert(
-                    "etw_dotnet",
-                    pid,
-                    format!("Reflective .NET Dynamic Assembly Load (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.DOTNET_REFLECTIVE_LOAD",
-                        Category::Behavior,
-                        75,
-                        "Dynamic/in-memory .NET assembly exhibits evasion or injection indicators",
-                    )
-                    .with_mitre("T1620"),
-                )
-            })
+            reflective.then(|| etw_rule_alert(
+                "etw_dotnet", pid, format!("Reflective .NET Dynamic Assembly Load (pid={pid})"), preview,
+                "ETW.DOTNET_REFLECTIVE_LOAD", 75,
+                "Dynamic/in-memory .NET assembly exhibits evasion or injection indicators", "T1620",
+            ))
         }
-        ("dotnet", 143) => {
-            let tamper = (lower.contains("amsiscanbuffer") || lower.contains("amsiutils"))
-                || (lower.contains("etweventwrite") && lower.contains("patch"));
-            tamper.then(|| {
-                make_etw_alert(
-                    "etw_dotnet",
-                    pid,
-                    format!(".NET Runtime Method Tampering (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.DOTNET_METHOD_TAMPER",
-                        Category::Behavior,
-                        80,
-                        "DotNETRuntime MethodLoad indicates AMSI/ETW tampering method",
-                    )
-                    .with_mitre("T1562.001"),
-                )
-            })
-        }
-        ("backup", 5 | 14 | 19 | 517 | 524) => {
-            let catalog_wipe = ["delete", "catalog", "shadow", "backup", "wbadmin", "removed"]
-                .iter()
-                .any(|k| lower.contains(k));
-            catalog_wipe.then(|| {
-                make_etw_alert(
-                    "etw_backup",
-                    pid,
-                    format!("Windows Backup / Shadow-Copy Tampering (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.BACKUP_TAMPER",
-                        Category::Behavior,
-                        80,
-                        "Microsoft-Windows-Backup reported backup catalog or recovery modification",
-                    )
-                    .with_mitre("T1490"),
-                )
-            })
-        }
-        ("audit_cve", 1) => Some(make_etw_alert(
-            "etw_audit_cve",
-            pid,
-            format!("Windows Kernel CVE Exploit Attempt (pid={pid})"),
-            preview,
-            Finding::new(
-                "ETW.WINDOWS_CVE_EXPLOIT",
-                Category::Behavior,
-                90,
-                "Microsoft-Windows-Audit-CVE flagged a potential OS privilege-escalation exploit",
-            )
-            .with_mitre("T1068"),
-        )),
-        ("eventlog", 104) => Some(make_etw_alert(
-            "etw_eventlog",
-            pid,
-            format!("Windows Event Log Cleared (pid={pid})"),
-            preview,
-            Finding::new(
-                "ETW.EVENTLOG_CLEARED",
-                Category::Behavior,
-                75,
-                "Windows event log channel was cleared (defense evasion / anti-forensics)",
-            )
-            .with_mitre("T1070.001"),
-        )),
-        ("taskscheduler", 106 | 140) => {
-            let risky = [
-                "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
-                "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\roaming\\",
-            ]
+        ("dotnet", 143) => ((lower.contains("amsiscanbuffer") || lower.contains("amsiutils"))
+            || (lower.contains("etweventwrite") && lower.contains("patch")))
+            .then(|| etw_rule_alert(
+                "etw_dotnet", pid, format!(".NET Runtime Method Tampering (pid={pid})"), preview,
+                "ETW.DOTNET_METHOD_TAMPER", 80,
+                "DotNETRuntime MethodLoad indicates AMSI/ETW tampering method", "T1562.001",
+            )),
+        ("backup", 5 | 14 | 19 | 517 | 524) => ["delete", "catalog", "shadow", "backup", "wbadmin", "removed"]
             .iter()
-            .any(|k| lower.contains(k));
-            risky.then(|| {
-                make_etw_alert(
-                    "etw_taskscheduler",
-                    pid,
-                    format!("Suspicious Scheduled Task Registered (pid={pid})"),
-                    preview,
-                    Finding::new(
-                        "ETW.TASK_PERSISTENCE",
-                        Category::Behavior,
-                        70,
-                        "TaskScheduler registered/updated task invoking script host or drop-zone payload",
-                    )
-                    .with_mitre("T1053.005"),
-                )
-            })
-        }
+            .any(|k| lower.contains(k))
+            .then(|| etw_rule_alert(
+                "etw_backup", pid, format!("Windows Backup / Shadow-Copy Tampering (pid={pid})"), preview,
+                "ETW.BACKUP_TAMPER", 80,
+                "Microsoft-Windows-Backup reported backup catalog or recovery modification", "T1490",
+            )),
+        ("audit_cve", 1) => Some(etw_rule_alert(
+            "etw_audit_cve", pid, format!("Windows Kernel CVE Exploit Attempt (pid={pid})"), preview,
+            "ETW.WINDOWS_CVE_EXPLOIT", 90,
+            "Microsoft-Windows-Audit-CVE flagged a potential OS privilege-escalation exploit", "T1068",
+        )),
+        ("eventlog", 104) => Some(etw_rule_alert(
+            "etw_eventlog", pid, format!("Windows Event Log Cleared (pid={pid})"), preview,
+            "ETW.EVENTLOG_CLEARED", 75,
+            "Windows event log channel was cleared (defense evasion / anti-forensics)", "T1070.001",
+        )),
+        ("taskscheduler", 106 | 140) => [
+            "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+            "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\roaming\\",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        .then(|| etw_rule_alert(
+            "etw_taskscheduler", pid, format!("Suspicious Scheduled Task Registered (pid={pid})"), preview,
+            "ETW.TASK_PERSISTENCE", 70,
+            "TaskScheduler registered/updated task invoking script host or drop-zone payload", "T1053.005",
+        )),
         ("dns_client", 3008 | 3020) => {
             let candidate = text_payload
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
@@ -728,6 +646,7 @@ where
     let thread = thread::Builder::new()
         .name("rubber-etw-consumer".to_string())
         .spawn(move || {
+            let _ = crate::hardening::harden_current_thread_dacl();
             let h = windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
                 Value: raw_handle,
             };

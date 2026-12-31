@@ -8,7 +8,7 @@ use std::path::Path;
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::signatures::hex_encode;
-use crate::util::{is_unc_or_device_path, path_matches_prefix};
+use crate::util::{ensure_safe_local_mutation_path, is_unc_or_device_path, path_matches_prefix};
 
 const HASH_EXCLUSIONS: TableDefinition<&[u8; 32], &str> = TableDefinition::new("hash_exclusions");
 const PATH_EXCLUSIONS: TableDefinition<&str, &str> = TableDefinition::new("path_exclusions");
@@ -50,6 +50,7 @@ pub struct ExclusionStore {
 
 impl ExclusionStore {
     pub fn open(path: &Path) -> Result<Self, String> {
+        ensure_safe_local_mutation_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -184,8 +185,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
 fn validate_and_normalize_exclusion_path(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Exclusion path cannot be empty".to_string());
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Exclusion path cannot be empty or contain control characters".to_string());
     }
     if trimmed.contains('*') || trimmed.contains('?') {
         return Err("Wildcard exclusions ('*', '?') are rejected for safety; exclude a specific path or SHA-256".to_string());

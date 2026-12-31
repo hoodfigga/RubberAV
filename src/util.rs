@@ -51,6 +51,28 @@ pub fn random_hex(bytes_len: usize) -> String {
     hex_encode(&out)
 }
 
+/// Panic-free little-endian `u16` reader for untrusted binary formats.
+#[inline]
+pub fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+/// Panic-free little-endian `u32` reader for untrusted binary formats.
+#[inline]
+pub fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Generates a non-zero CSPRNG `u64` token (used for authenticating internal IPC/window messages).
+pub fn random_u64() -> u64 {
+    let chunk = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&chunk.as_slice()[..8]);
+    u64::from_le_bytes(arr) | 1
+}
+
 /// Returns `true` if `path` is a UNC network path (`\\server\share`, `\\?\UNC\...`) or raw Win32
 /// device namespace path (`\\.\...`) that could trigger outbound NTLMv2 relay or device I/O.
 pub fn is_unc_or_device_path(path: &Path) -> bool {
@@ -154,16 +176,43 @@ pub fn write_atomic_safe(
     }
 
     if overwrite
-        && let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Refusing to replace symlink '{}'", dest.display()));
-            }
-            if let Err(e) = fs::remove_file(dest) {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("Failed to replace existing file: {e}"));
-            }
+        && let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Refusing to replace symlink '{}'", dest.display()));
+    }
+
+    #[cfg(windows)]
+    if overwrite {
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w = to_wide_path(&tmp);
+        let dst_w = to_wide_path(dest);
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
         }
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to finalize '{}': {err}", dest.display()));
+    }
+
+    #[cfg(not(windows))]
+    if overwrite
+        && let Ok(_) = fs::symlink_metadata(dest)
+        && let Err(e) = fs::remove_file(dest)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to replace existing file: {e}"));
+    }
 
     fs::rename(&tmp, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp);

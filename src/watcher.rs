@@ -208,6 +208,7 @@ impl RealtimeShield {
                         .unwrap_or_else(|| "root".to_string())
                 ))
                 .spawn(move || {
+                    let _ = crate::hardening::harden_current_thread_dacl();
                     use windows_sys::Win32::Storage::FileSystem::{
                         FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
                     };
@@ -216,7 +217,7 @@ impl RealtimeShield {
                         recursive,
                         stop_event,
                         &stop_clone,
-                        ready_tx,
+                        &ready_tx,
                         |action, full| {
                             if matches!(
                                 action,
@@ -232,9 +233,13 @@ impl RealtimeShield {
                 .map_err(|e| format!("Failed to spawn watcher thread: {e}"))?;
 
             // Wait until ReadDirectoryChangesW is armed so callers don't race initial drops.
-            match ready_rx.recv() {
-                Ok(Ok(())) => watcher_threads.push(handle),
-                Ok(Err(e)) => {
+            let ready_res = ready_rx
+                .recv()
+                .map_err(|_| format!("Watcher thread exited unexpectedly for {}", dir.display()))
+                .and_then(|r| r);
+            match ready_res {
+                Ok(()) => watcher_threads.push(handle),
+                Err(e) => {
                     stop_flag.store(true, Ordering::SeqCst);
                     unsafe {
                         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -247,12 +252,6 @@ impl RealtimeShield {
                         CloseHandle(stop_event as HANDLE);
                     }
                     return Err(e);
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "Watcher thread exited unexpectedly for {}",
-                        dir.display()
-                    ));
                 }
             }
         }
@@ -272,16 +271,17 @@ impl RealtimeShield {
         let dispatcher_thread = thread::Builder::new()
             .name("rubber-shield-dispatcher".to_string())
             .spawn(move || {
+                let _ = crate::hardening::harden_current_thread_dacl();
                 run_dispatcher(
-                    rx,
-                    stop_disp,
+                    &rx,
+                    &stop_disp,
                     debounce,
                     auto_quarantine,
-                    ignore_norms,
-                    engine,
-                    scan_cfg,
-                    cache,
-                    vault,
+                    &ignore_norms,
+                    &engine,
+                    &scan_cfg,
+                    cache.as_deref(),
+                    vault.as_deref(),
                     on_event,
                 )
             })
@@ -299,20 +299,21 @@ impl RealtimeShield {
 
 #[allow(clippy::too_many_arguments)]
 fn run_dispatcher<F>(
-    rx: mpsc::Receiver<PathBuf>,
-    stop_flag: Arc<AtomicBool>,
+    rx: &mpsc::Receiver<PathBuf>,
+    stop_flag: &AtomicBool,
     debounce: Duration,
     auto_quarantine: bool,
-    ignore_norms: Vec<String>,
-    engine: Arc<ScanEngine>,
-    scan_cfg: ScanConfig,
-    cache: Option<Arc<ScanCache>>,
-    vault: Option<Arc<QuarantineVault>>,
+    ignore_norms: &[String],
+    engine: &ScanEngine,
+    scan_cfg: &ScanConfig,
+    cache: Option<&ScanCache>,
+    vault: Option<&QuarantineVault>,
     on_event: F,
 ) -> ShieldStats
 where
     F: Fn(ShieldEvent),
 {
+    const MAX_PENDING_PATHS: usize = 8192;
     let mut stats = ShieldStats::default();
     // Tracks pending paths with (due_instant, retry_count).
     let mut pending: HashMap<PathBuf, (Instant, u8)> = HashMap::new();
@@ -335,15 +336,13 @@ where
         match rx.recv_timeout(wait) {
             Ok(path) => {
                 stats.raw_events += 1;
-                if should_ignore(&path, &ignore_norms) {
-                    continue;
+                if !should_ignore(&path, ignore_norms) && pending.len() < MAX_PENDING_PATHS {
+                    pending.insert(path, (Instant::now() + debounce, 0));
                 }
-                let due = Instant::now() + debounce;
-                pending.insert(path, (due, 0));
                 // Drain any immediately queued notifications without sleeping.
                 while let Ok(more) = rx.try_recv() {
                     stats.raw_events += 1;
-                    if !should_ignore(&more, &ignore_norms) {
+                    if !should_ignore(&more, ignore_norms) && pending.len() < MAX_PENDING_PATHS {
                         pending.insert(more, (Instant::now() + debounce, 0));
                     }
                 }
@@ -365,36 +364,36 @@ where
                 break;
             }
             // Skip deleted files or directories silently.
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
             };
             if !meta.is_file() || meta.file_type().is_symlink() {
                 continue;
             }
 
-            match engine.scan_file_cached(&path, &scan_cfg, cache.as_deref()) {
+            match engine.scan_file_cached(&path, scan_cfg, cache) {
                 Ok(verdict) => {
                     stats.files_scanned += 1;
                     let mut quarantined_id = None;
                     if verdict.severity == Severity::Malicious && !verdict.excluded {
                         stats.threats_detected += 1;
                         if auto_quarantine
-                            && let Some(ref qv) = vault {
-                                match qv.quarantine_file(&path, &verdict) {
-                                    Ok(rec) => {
-                                        stats.files_quarantined += 1;
-                                        quarantined_id = Some(rec.id);
-                                    }
-                                    Err(err) => {
-                                        stats.errors += 1;
-                                        on_event(ShieldEvent::QuarantineError {
-                                            path: path.clone(),
-                                            error: err,
-                                        });
-                                    }
+                            && let Some(qv) = vault
+                        {
+                            match qv.quarantine_file(&path, &verdict) {
+                                Ok(rec) => {
+                                    stats.files_quarantined += 1;
+                                    quarantined_id = Some(rec.id);
+                                }
+                                Err(err) => {
+                                    stats.errors += 1;
+                                    on_event(ShieldEvent::QuarantineError {
+                                        path: path.clone(),
+                                        error: err,
+                                    });
                                 }
                             }
+                        }
                     }
                     on_event(ShieldEvent::Scanned {
                         verdict,
@@ -453,7 +452,7 @@ pub(crate) fn watch_dir_overlapped<F>(
     recursive: bool,
     stop_event: usize,
     stop_flag: &AtomicBool,
-    ready_tx: mpsc::Sender<Result<(), String>>,
+    ready_tx: &mpsc::Sender<Result<(), String>>,
     mut on_record: F,
 ) where
     F: FnMut(u32, PathBuf),
@@ -573,10 +572,11 @@ pub(crate) fn watch_dir_overlapped<F>(
         let raw =
             unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, bytes_returned as usize) };
         let mut offset = 0usize;
-        while offset + 12 <= raw.len() {
-            let next_off = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as usize;
-            let action = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap());
-            let name_len = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        while let (Some(next_off), Some(action), Some(name_len)) = (
+            crate::util::read_u32_le(raw, offset).map(|v| v as usize),
+            crate::util::read_u32_le(raw, offset + 4),
+            crate::util::read_u32_le(raw, offset + 8).map(|v| v as usize),
+        ) {
             let ns = offset + 12;
             let ne = ns.saturating_add(name_len);
             if ne <= raw.len() {

@@ -185,8 +185,9 @@ fn scan_single_process(
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
-        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE,
+        PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_GUARD,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
@@ -202,6 +203,7 @@ fn scan_single_process(
 
     let mut addr: usize = 0;
     let mut regions_inspected = 0usize;
+    let mut queries = 0usize;
     let mut findings = Vec::new();
     let mut unbacked_thread_flagged = false;
 
@@ -216,10 +218,12 @@ fn scan_single_process(
     );
     const MAX_REGION_READ: usize = 512 * 1024; // Cap per-region read at 512 KiB for speed.
     const MAX_REGIONS_PER_PROC: usize = 512;
+    const MAX_QUERIES_PER_PROC: usize = 16_384;
 
     let mut buf = vec![0u8; MAX_REGION_READ];
 
-    while regions_inspected < MAX_REGIONS_PER_PROC {
+    while regions_inspected < MAX_REGIONS_PER_PROC && queries < MAX_QUERIES_PER_PROC {
+        queries += 1;
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
         let ret = unsafe {
             VirtualQueryEx(
@@ -246,11 +250,19 @@ fn scan_single_process(
                 | PAGE_EXECUTE_READWRITE
                 | PAGE_EXECUTE_WRITECOPY))
             != 0;
+        let is_rwx = (prot & PAGE_EXECUTE_READWRITE) != 0;
         let is_guard = (prot & PAGE_GUARD) != 0;
 
-        if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && is_exec && !is_guard {
+        // Inspect unbacked MEM_PRIVATE exec regions AND RWX MEM_MAPPED sections (NtMapViewOfSection injection).
+        let is_suspect_region = mbi.State == MEM_COMMIT
+            && !is_guard
+            && ((mbi.Type == MEM_PRIVATE && is_exec) || (mbi.Type == MEM_MAPPED && is_rwx));
+
+        if is_suspect_region {
             regions_inspected += 1;
-            let protect_label = if (prot & PAGE_EXECUTE_READWRITE) != 0 {
+            let protect_label = if mbi.Type == MEM_MAPPED {
+                "MAPPED-RWX"
+            } else if is_rwx {
                 "RWX"
             } else {
                 "RX"
@@ -299,7 +311,6 @@ fn scan_single_process(
         }
     }
 
-    let _ = MEM_IMAGE; // Used by inspect_modules_for_patching_and_hollowing.
     unsafe { CloseHandle(handle) };
     Some((regions_inspected, findings))
 }

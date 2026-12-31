@@ -225,7 +225,8 @@ pub fn snapshot_tcp_connections() -> Result<Vec<TcpConnection>, String> {
 
     let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
     let max_rows = (buf.len() - 4) / row_size;
-    let num_entries = (u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize).min(max_rows);
+    let num_entries =
+        (crate::util::read_u32_le(&buf, 0).unwrap_or(0) as usize).min(max_rows);
     let mut out = Vec::with_capacity(num_entries);
 
     for i in 0..num_entries {
