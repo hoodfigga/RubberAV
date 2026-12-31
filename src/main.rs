@@ -11,15 +11,15 @@ use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
     detect_sysmon_status, evaluate_connection, evaluate_domain, evaluate_persistence_entry,
     evaluate_process, generate_rule_keypair, generate_sysmon_config_xml, harden_directory_acl,
-    install_service, load_rules_dir, query_lsass_run_as_ppl, query_service_status,
-    run_as_windows_service, scan_process_memory, sign_rules_file, snapshot_dns_cache,
-    snapshot_processes, snapshot_tcp_connections, start_dashboard, start_dashboard_with_stores,
-    start_etw_sensor, start_service, stop_service, test_rules_dir, uninstall_service,
-    verify_or_seal_binary_integrity, verify_rules_file, BackupVault, BehaviorConfig,
-    BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus, LoadedRulePack,
-    PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard, RealtimeShield,
-    ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus, WatchConfig,
-    WfpBlocker, DEFAULT_RETENTION_SECS,
+    install_service, launch_desktop_app, load_rules_dir, query_lsass_run_as_ppl,
+    query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
+    snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
+    start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
+    uninstall_service, verify_or_seal_binary_integrity, verify_rules_file, AppPaths, BackupVault,
+    BehaviorConfig, BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus,
+    LoadedRulePack, PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard,
+    RealtimeShield, ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus,
+    WatchConfig, WfpBlocker, DEFAULT_RETENTION_SECS,
 };
 
 static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
@@ -32,6 +32,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "app" | "gui" => run_desktop_app(&args[1..]),
         "protect" => run_protect(&args[1..]),
         "scan" => run_scan(&args[1..]),
         "watch" => run_watch(&args[1..]),
@@ -60,8 +61,9 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Rubber v1.3.0 (Open-source user-mode Windows antivirus)\n\
+        "Rubber v1.4.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
+           rubber app [--arm]   (launch standalone native desktop application dialog)\n  \
            rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--wfp-block] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
            rubber scan <path> [--quarantine] [--rules <dir>] [--pubkey <file>] [--json] [--all]\n                     [--threads N] [--max-depth N] [--no-archives] [--cache <path> | --no-cache]\n                     [--no-verify] [--vault <dir>] [--exclusions <path>]\n  \
            rubber watch [dir1 dir2 ...] [--quarantine] [--debounce-ms N] [--no-recursive] [--json] [--all]\n  \
@@ -81,6 +83,27 @@ fn print_usage() {
            rubber doctor [--harden]\n  \
            rubber selftest"
     );
+}
+
+fn run_desktop_app(args: &[String]) -> ExitCode {
+    let auto_arm = args.iter().any(|a| a == "--arm");
+    let paths = AppPaths {
+        data_dir: default_data_dir(),
+        cache_path: default_cache_path(),
+        vault_dir: default_vault_dir(),
+        backup_dir: default_backup_dir(),
+        exclusions_path: default_exclusions_path(),
+        rules_dir: default_rules_dir(),
+        feed_db_path: default_feed_db_path(),
+        manifest_path: default_manifest_path(),
+    };
+    match launch_desktop_app(paths, auto_arm) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn default_data_dir() -> PathBuf {

@@ -27,7 +27,8 @@ Rubber combines static analysis, incremental caching, cryptographic signature ve
 | Process Memory Scanner | `src/memscan.rs` | Non-admin user-mode `VirtualQueryEx`, `ReadProcessMemory`, `K32QueryWorkingSetEx`, and `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` scanner detecting unbacked `MEM_PRIVATE` PE images, in-memory signatures, unbacked thread starts, copy-on-write patched OS security DLLs (`ntdll`, `amsi`, `advapi32`, `kernelbase`), and process hollowing, herpaderping, and ghosting without trusting the PEB. |
 | Network, DNS & WFP Containment | `src/network.rs`, `src/wfp.rs` | Maps active IPv4 TCP connections to owning PIDs (`GetExtendedTcpTable`), inspects the local Windows DNS cache (`DnsGetCacheDataTable`), flags LOLBin/drop-zone sockets, C2 ports, blocked IPs/domains, and DGA domains, and provides dynamic-session Ring-0 WFP outbound IP/app blocking (`fwpuclnt.dll`, `FWPM_SESSION_FLAG_DYNAMIC`) with mandatory loopback and self exemptions when elevated. |
 | Ransomware Guard | `src/ransomware.rs` | Plants hidden canary files, stores gzip-compressed snapshots across ~95 user document/code/database/archive/media extensions in `redb`, detects canary tampering, high-entropy overwrite bursts, and mass ransomware-extension renames, optionally suspends offending processes via Windows Restart Manager (`RmGetList`) fused with `Kernel-File` ETW issuing-PID attribution + `NtSuspendProcess`, and rolls back damaged files. |
-| Hardening, Service & UI | `src/hardening.rs`, `src/service.rs`, `src/dashboard.rs` | Seals keys and binary integrity manifests with Windows DPAPI, restricts `%LOCALAPPDATA%\Rubber` NTFS ACLs to `SYSTEM`, `Administrators`, and the current user SID, supports native Windows Service registration (`RubberAV`), and serves a localhost-only (`127.0.0.1`) HTTP dashboard with a per-session `X-Rubber-Token` CSRF header. |
+| Desktop App Dialog | `src/app_ui.rs` | Standalone native Windows desktop application (`rubber app`) built with `eframe`/`egui` (OpenGL glow) featuring yellow-on-obsidian styling, custom window icon, native Win32 folder/file pickers, real-time protection controls, scanner, memory/process inspector, network/WFP containment, ransomware recovery, quarantine manager, and system doctor. |
+| Hardening, Service & Web UI | `src/hardening.rs`, `src/service.rs`, `src/dashboard.rs` | Seals keys and binary integrity manifests with Windows DPAPI, restricts `%LOCALAPPDATA%\Rubber` NTFS ACLs to `SYSTEM`, `Administrators`, and the current user SID, supports native Windows Service registration (`RubberAV`), and serves a localhost-only (`127.0.0.1`) HTTP dashboard with a per-session `X-Rubber-Token` CSRF header. |
 
 ## Measured Performance
 
@@ -62,6 +63,10 @@ All tests use benign synthetic fixtures (EICAR decoded in memory, synthetic PE64
 ## CLI Reference
 
 ```powershell
+# Standalone native Windows desktop application dialog (add --arm to auto-start real-time shields)
+rubber app
+rubber app --arm
+
 # Unified real-time protection (file shield + behavior monitor + ransomware guard + localhost UI; add --wfp-block when elevated)
 rubber protect --quarantine --freeze --ui 17890
 

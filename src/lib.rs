@@ -1,3 +1,4 @@
+pub mod app_ui;
 pub mod archive;
 pub mod behavior;
 pub mod cache;
@@ -21,6 +22,7 @@ pub mod verdict;
 pub mod watcher;
 pub mod wfp;
 
+pub use app_ui::{launch_desktop_app, pick_file_dialog, pick_folder_dialog, AppPaths};
 pub use behavior::{
     evaluate_persistence_entry, evaluate_process, normalize_cmd_obfuscation, snapshot_processes,
     BehaviorAlert, BehaviorConfig, BehaviorMonitor, BehaviorMonitorHandle, BehaviorStats,

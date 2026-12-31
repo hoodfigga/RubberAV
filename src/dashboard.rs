@@ -425,7 +425,7 @@ fn build_status_json(ctx: &DashboardContext) -> String {
     };
 
     let mut out = format!(
-        "{{\"version\":\"1.3.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{},\"exclusions_count\":{},\"backup_count\":{},\"events\":[",
+        "{{\"version\":\"1.4.0\",\"files_scanned\":{},\"threats_detected\":{},\"files_quarantined\":{},\"behavior_alerts\":{},\"ransomware_alerts\":{},\"files_restored\":{},\"quarantine_count\":{},\"exclusions_count\":{},\"backup_count\":{},\"events\":[",
         ctx.hub.files_scanned.load(Ordering::Relaxed),
         ctx.hub.threats_detected.load(Ordering::Relaxed),
         ctx.hub.files_quarantined.load(Ordering::Relaxed),
@@ -558,7 +558,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Rubber Antivirus <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.3.0 &middot; Localhost Console</span></h1>
+  <h1>Rubber Antivirus <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.4.0 &middot; Localhost Console</span></h1>
   <span class="pill" id="liveBadge">SHIELD ONLINE</span>
 </header>
 
