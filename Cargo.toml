@@ -1,0 +1,39 @@
+[package]
+name = "rubber"
+version = "1.1.0"
+edition = "2024"
+description = "Rubber: clean-room, user-mode Windows antivirus engine in Rust"
+
+[dependencies]
+aho-corasick = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core"] }
+flate2 = "1"
+redb = "2"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
+    "Win32_System_Services",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+opt-level = 3

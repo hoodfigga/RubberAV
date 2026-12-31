@@ -1,0 +1,394 @@
+//! Real-Time Windows ETW Sensor (Kernel-Process + PowerShell ScriptBlock Event 4104, optional Admin mode)
+//! and Windows Scheduled Task XML Persistence Auditor (works without Admin on readable tasks).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use crate::behavior::{evaluate_persistence_entry, BehaviorAlert, PersistenceEntry};
+use crate::script::analyze_script_content;
+use crate::verdict::{Category, Finding, Severity};
+
+#[derive(Debug, Clone)]
+pub struct ScheduledTaskAudit {
+    pub total_tasks_parsed: usize,
+    pub alerts: Vec<BehaviorAlert>,
+}
+
+/// Parses a Windows Scheduled Task XML string and extracts `<Command>` + `<Arguments>` actions.
+pub fn parse_scheduled_task_xml(xml: &str) -> Vec<String> {
+    let mut actions = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut pos = 0usize;
+
+    while let Some(rel_start) = lower[pos..].find("<exec>") {
+        let exec_start = pos + rel_start;
+        let exec_end = lower[exec_start..]
+            .find("</exec>")
+            .map(|e| exec_start + e)
+            .unwrap_or(xml.len());
+        let block = &xml[exec_start..exec_end];
+        let block_lower = &lower[exec_start..exec_end];
+
+        if let Some(cmd) = extract_xml_tag(block, block_lower, "command") {
+            let args = extract_xml_tag(block, block_lower, "arguments").unwrap_or_default();
+            let combined = if args.is_empty() {
+                cmd
+            } else {
+                format!("{cmd} {args}")
+            };
+            actions.push(combined);
+        }
+        pos = exec_end;
+    }
+
+    actions
+}
+
+fn extract_xml_tag(raw: &str, lower: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = lower.find(&open)? + open.len();
+    let e = lower[s..].find(&close)? + s;
+    let val = raw[s..e]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+/// Audits Windows Scheduled Task XML definitions under `tasks_dir` (default `C:\Windows\System32\Tasks`).
+/// Returns only high-risk (`Severity::Malicious`) task alerts to keep signal clean on stock Windows.
+pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
+    let mut parsed = 0usize;
+    let mut alerts = Vec::new();
+    if !tasks_dir.is_dir() {
+        return ScheduledTaskAudit {
+            total_tasks_parsed: 0,
+            alerts,
+        };
+    }
+
+    let mut stack = vec![tasks_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = ent.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if let Ok(raw) = fs::read(&p) {
+                    let xml = decode_task_xml_bytes(&raw);
+                    let actions = parse_scheduled_task_xml(&xml);
+                    if !actions.is_empty() {
+                        parsed += 1;
+                    }
+                    for action_cmd in actions {
+                        let task_name = p
+                            .strip_prefix(tasks_dir)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .into_owned();
+                        let alert = evaluate_persistence_entry(&PersistenceEntry {
+                            key_path: "ScheduledTask".to_string(),
+                            value_name: task_name,
+                            value_data: action_cmd,
+                        });
+                        if alert.severity == Severity::Malicious {
+                            alerts.push(alert);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ScheduledTaskAudit {
+        total_tasks_parsed: parsed,
+        alerts,
+    }
+}
+
+/// Decodes Windows Scheduled Task XML (which is commonly UTF-16LE with BOM or UTF-8).
+fn decode_task_xml_bytes(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+/// Evaluates a deobfuscated PowerShell ScriptBlock (ETW Event 4104) through the script engine.
+pub fn evaluate_powershell_scriptblock(pid: u32, script_text: &str) -> Option<BehaviorAlert> {
+    let mut findings = Vec::new();
+    let _ = analyze_script_content(Path::new("scriptblock.ps1"), script_text.as_bytes(), &mut findings);
+    if findings.is_empty() {
+        return None;
+    }
+    let score: u32 = findings
+        .iter()
+        .fold(0u32, |acc, f| acc.saturating_add(f.score))
+        .min(100);
+    let severity = Severity::from_score(score);
+    let preview: String = script_text.chars().take(180).collect();
+
+    Some(BehaviorAlert {
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        source: "etw_powershell",
+        pid: Some(pid),
+        subject: format!("PowerShell ScriptBlock (pid={pid})"),
+        detail_line: preview,
+        score,
+        severity,
+        findings: findings
+            .into_iter()
+            .map(|f| Finding::new(f.rule_id, Category::Behavior, f.score, f.detail))
+            .collect(),
+        terminated: false,
+    })
+}
+
+pub struct EtwSensorHandle {
+    stop_flag: Arc<AtomicBool>,
+    session_name: String,
+    trace_handle: u64,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EtwSensorHandle {
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            stop_etw_session(&self.session_name, self.trace_handle);
+            self.trace_handle = 0;
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for EtwSensorHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+/// Starts a real-time ETW trace session subscribed to `Microsoft-Windows-Kernel-Process`
+/// and `Microsoft-Windows-PowerShell` (Event 4104). Requires Administrator privileges;
+/// returns a clean `Err` on non-admin systems so callers can fall back seamlessly.
+#[cfg(windows)]
+pub fn start_etw_sensor<F>(on_alert: F) -> Result<EtwSensorHandle, String>
+where
+    F: Fn(BehaviorAlert) + Send + Sync + 'static,
+{
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_LOGFILEW,
+        EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    };
+
+    const SESSION_NAME: &str = "RubberAV_ETW_Realtime";
+    // Microsoft-Windows-PowerShell {A0C1853B-5C40-4B15-8766-3CF1C58F985A}
+    const PS_GUID: GUID = GUID {
+        data1: 0xA0C1853B,
+        data2: 0x5C40,
+        data3: 0x4B15,
+        data4: [0x87, 0x66, 0x3C, 0xF1, 0xC5, 0x8F, 0x98, 0x5A],
+    };
+    // Microsoft-Windows-Kernel-Process {22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}
+    const KERNEL_PROC_GUID: GUID = GUID {
+        data1: 0x22FB2CD6,
+        data2: 0x0E7B,
+        data3: 0x422B,
+        data4: [0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16],
+    };
+
+    static ETW_CB: OnceLock<std::sync::Mutex<Option<Arc<dyn Fn(BehaviorAlert) + Send + Sync>>>> =
+        OnceLock::new();
+    let cb_slot = ETW_CB.get_or_init(|| std::sync::Mutex::new(None));
+    *cb_slot.lock().unwrap() = Some(Arc::new(on_alert));
+
+    let name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 64;
+    let mut prop_buf = vec![0u8; prop_size];
+
+    let props = unsafe { &mut *(prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+    props.Wnode.BufferSize = prop_size as u32;
+    props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    props.Wnode.ClientContext = 1; // QPC clock
+    props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+
+    let mut session_handle: CONTROLTRACE_HANDLE = unsafe { zeroed() };
+    let mut st = unsafe { StartTraceW(&mut session_handle, name_w.as_ptr(), props) };
+    if st == ERROR_ALREADY_EXISTS {
+        stop_etw_session(SESSION_NAME, 0);
+        st = unsafe { StartTraceW(&mut session_handle, name_w.as_ptr(), props) };
+    }
+    if st == ERROR_ACCESS_DENIED {
+        return Err("ETW real-time trace requires Administrator privileges (non-admin monitor fallback active)".to_string());
+    }
+    if st != ERROR_SUCCESS {
+        return Err(format!("StartTraceW failed (Win32 error {st})"));
+    }
+
+    // Enable PowerShell ScriptBlock & Kernel-Process providers.
+    let _ = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            &PS_GUID,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            0x0000_0000_0000_0001,
+            0,
+            0,
+            null(),
+        )
+    };
+    let _ = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            &KERNEL_PROC_GUID,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            0x10, // WINEVENT_KEYWORD_PROCESS
+            0,
+            0,
+            null(),
+        )
+    };
+
+    unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
+        if record.is_null() {
+            return;
+        }
+        let rec = unsafe { &*record };
+        let event_id = rec.EventHeader.EventDescriptor.Id;
+        let pid = rec.EventHeader.ProcessId;
+        // PowerShell Event 4104 (ScriptBlock Logging): scan UTF-16LE user payload for script indicators.
+        if event_id == 4104 && !rec.UserData.is_null() && rec.UserDataLength >= 16 {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
+            };
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
+                .collect();
+            let text = String::from_utf16_lossy(&u16s);
+            if let Some(alert) = evaluate_powershell_scriptblock(pid, &text) {
+                if let Some(slot) = ETW_CB.get() {
+                    if let Some(cb) = slot.lock().unwrap().as_ref() {
+                        cb(alert);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+    let mut name_mut = name_w;
+    logfile.LoggerName = name_mut.as_mut_ptr();
+    logfile.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(event_callback);
+
+    let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+    if trace_handle.Value == u64::MAX {
+        stop_etw_session(SESSION_NAME, 0);
+        return Err("OpenTraceW failed".to_string());
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let raw_handle = trace_handle.Value;
+    let thread = thread::Builder::new()
+        .name("rubber-etw-consumer".to_string())
+        .spawn(move || {
+            let mut h = windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
+                Value: raw_handle,
+            };
+            unsafe {
+                let _ = ProcessTrace(&mut h, 1, null_mut(), null_mut());
+            }
+        })
+        .map_err(|e| format!("Failed to spawn ETW consumer: {e}"))?;
+
+    Ok(EtwSensorHandle {
+        stop_flag,
+        session_name: SESSION_NAME.to_string(),
+        trace_handle: raw_handle,
+        thread: Some(thread),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn start_etw_sensor<F>(_on_alert: F) -> Result<EtwSensorHandle, String>
+where
+    F: Fn(BehaviorAlert) + Send + Sync + 'static,
+{
+    Err("ETW sensor requires Windows".to_string())
+}
+
+#[cfg(windows)]
+fn stop_etw_session(session_name: &str, trace_handle: u64) {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        CloseTrace, ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_PROPERTIES, PROCESSTRACE_HANDLE,
+    };
+
+    if trace_handle != 0 && trace_handle != u64::MAX {
+        unsafe {
+            CloseTrace(PROCESSTRACE_HANDLE {
+                Value: trace_handle,
+            });
+        }
+    }
+    let name_w: Vec<u16> = session_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 64;
+    let mut prop_buf = vec![0u8; prop_size];
+    let props = unsafe { &mut *(prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+    props.Wnode.BufferSize = prop_size as u32;
+    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    let zero_h: CONTROLTRACE_HANDLE = unsafe { zeroed() };
+    unsafe {
+        ControlTraceW(zero_h, name_w.as_ptr(), props, EVENT_TRACE_CONTROL_STOP);
+    }
+}
+
+pub fn default_tasks_dir() -> PathBuf {
+    PathBuf::from(r"C:\Windows\System32\Tasks")
+}

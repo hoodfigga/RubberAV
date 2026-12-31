@@ -1,0 +1,9 @@
+# Example Rubber external rule pack
+# Syntax:
+#   hash <64-hex-sha256> <rule_id> | <detail>
+#   pattern <score:1-100> <rule_id> <ascii-pattern> | <detail>
+#   hex <score:1-100> <rule_id> <hex-bytes> | <detail>
+#   ip <score:1-100> <rule_id> <ipv4> | <detail>
+
+# RFC 5737 TEST-NET-2 documentation IP for network-audit verification
+ip 85 NET.EXAMPLE_TEST_C2 198.51.100.251 | Example documentation test IP indicator

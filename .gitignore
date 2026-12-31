@@ -1,0 +1,13 @@
+# Build artifacts
+/target/
+
+# Secrets & local environment (NEVER commit!)
+.env
+.env.*
+!.env.example
+
+# Local runtime state & crypto keys
+*.redb
+*.key
+*.rqv
+*.manifest

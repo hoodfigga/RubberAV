@@ -1,0 +1,345 @@
+use std::path::Path;
+
+use crate::verdict::{Category, Finding};
+
+const EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "dll", "sys", "scr", "com", "cpl", "ocx", "drv", "efi", "pyd", "mui",
+];
+
+const SCRIPT_EXTS: &[&str] = &[
+    "ps1", "psm1", "psd1", "bat", "cmd", "vbs", "vbe", "js", "jse", "hta", "wsf", "wsh", "lnk",
+    "reg",
+];
+
+const DOCUMENT_OR_MEDIA_EXTS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "jpg", "jpeg", "png",
+    "gif", "bmp", "webp", "mp3", "mp4", "wav", "avi", "mkv", "mov",
+];
+
+pub fn is_script_extension(path: &Path) -> bool {
+    ext_lower(path)
+        .map(|e| SCRIPT_EXTS.contains(&e.as_str()))
+        .unwrap_or(false)
+}
+
+/// Checks filename tricks (RLO Unicode spoofing, double extensions) and magic-vs-extension mismatch.
+pub fn analyze_file_spoofing(path: &Path, is_pe_magic: bool, out: &mut Vec<Finding>) {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+
+    // 1. Right-to-Left Override (U+202E) extension masquerading.
+    if file_name.contains('\u{202E}') || file_name.contains('\u{202D}') {
+        out.push(Finding::new(
+            "SPOOF.RLO_FILENAME",
+            Category::FileSpoof,
+            75,
+            "Filename contains Unicode BiDi/RLO control character used to spoof extensions",
+        ));
+    }
+
+    // 2. Double-extension social engineering (e.g. invoice.pdf.exe, report.doc.vbs).
+    let lower_name = file_name.to_ascii_lowercase();
+    let parts: Vec<&str> = lower_name.split('.').collect();
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        let last_dangerous = EXECUTABLE_EXTS.contains(&last) || SCRIPT_EXTS.contains(&last);
+        let prev_decoy = DOCUMENT_OR_MEDIA_EXTS.contains(&prev);
+        if last_dangerous && prev_decoy {
+            out.push(Finding::new(
+                "SPOOF.DOUBLE_EXTENSION",
+                Category::FileSpoof,
+                45,
+                format!("Executable/script disguised with decoy double extension '.{prev}.{last}'"),
+            ));
+        }
+    }
+
+    // 3. PE binary disguised under a document/media extension (e.g. MZ/PE named invoice.pdf).
+    if is_pe_magic {
+        if let Some(ext) = ext_lower(path) {
+            if DOCUMENT_OR_MEDIA_EXTS.contains(&ext.as_str()) {
+                out.push(Finding::new(
+                    "SPOOF.PE_AS_DOCUMENT",
+                    Category::FileSpoof,
+                    60,
+                    format!("Windows PE executable masquerading with '.{ext}' extension"),
+                ));
+            }
+        }
+    }
+}
+
+/// Analyzes script files (and textual payloads) including inline Base64 PowerShell decoding.
+pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> bool {
+    let by_ext = is_script_extension(path);
+    let looks_text = looks_like_text(data);
+    if !by_ext && !looks_text {
+        return false;
+    }
+
+    // Cap text decoding at 1 MiB for speed & memory safety.
+    let slice = &data[..data.len().min(1024 * 1024)];
+    let text = String::from_utf8_lossy(slice);
+    let lower = text.to_ascii_lowercase();
+
+    // If not a script extension, require at least one script-host token before running heuristics.
+    if !by_ext {
+        let has_script_marker = [
+            "powershell",
+            "invoke-expression",
+            "wscript.shell",
+            "mshta",
+            "vssadmin",
+            "certutil",
+            "set-mppreference",
+            "frombase64string",
+        ]
+        .iter()
+        .any(|m| lower.contains(m));
+        if !has_script_marker {
+            return false;
+        }
+    }
+
+    score_script_text(&lower, "", out);
+
+    // Extract & decode Base64 blobs (handles both PowerShell UTF-16LE `-enc` and UTF-8 blobs).
+    for decoded in extract_decoded_base64(&text) {
+        let dec_lower = decoded.to_ascii_lowercase();
+        let before = out.len();
+        score_script_text(&dec_lower, "[decoded-b64] ", out);
+        if out.len() > before {
+            out.push(Finding::new(
+                "SCRIPT.OBFUSCATED_BASE64_PAYLOAD",
+                Category::ScriptHeuristic,
+                25,
+                "Suspicious commands concealed inside Base64-encoded payload",
+            ));
+            break;
+        }
+    }
+
+    true
+}
+
+fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
+    // 1. Ransomware / shadow-copy & recovery destruction.
+    let destroys_recovery = (lower.contains("vssadmin") && lower.contains("delete") && lower.contains("shadow"))
+        || (lower.contains("shadowcopy") && lower.contains("delete"))
+        || (lower.contains("bcdedit") && lower.contains("recoveryenabled") && lower.contains("no"))
+        || (lower.contains("wbadmin") && lower.contains("delete") && lower.contains("catalog"));
+    if destroys_recovery {
+        out.push(Finding::new(
+            "SCRIPT.SHADOWCOPY_DELETE",
+            Category::ScriptHeuristic,
+            70,
+            format!("{prefix}Attempts to delete Volume Shadow Copies or disable Windows recovery"),
+        ));
+    }
+
+    // 2. Download-and-execute cradle.
+    let has_exec = lower.contains("iex")
+        || lower.contains("invoke-expression")
+        || lower.contains("start-process")
+        || lower.contains("wscript.shell")
+        || lower.contains("shellexecute");
+    let has_download = lower.contains("downloadstring")
+        || lower.contains("downloadfile")
+        || lower.contains("net.webclient")
+        || lower.contains("invoke-webrequest")
+        || lower.contains("bitsadmin")
+        || (lower.contains("certutil") && lower.contains("urlcache"))
+        || (lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")));
+    if has_download && has_exec {
+        out.push(Finding::new(
+            "SCRIPT.DOWNLOAD_CRADLE",
+            Category::ScriptHeuristic,
+            55,
+            format!("{prefix}Contains remote download-and-execute cradle"),
+        ));
+    } else if lower.contains("certutil") && lower.contains("urlcache") {
+        out.push(Finding::new(
+            "SCRIPT.LOLBIN_CERTUTIL",
+            Category::ScriptHeuristic,
+            45,
+            format!("{prefix}Uses certutil -urlcache LOLBin download technique"),
+        ));
+    } else if lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")) {
+        out.push(Finding::new(
+            "SCRIPT.LOLBIN_MSHTA",
+            Category::ScriptHeuristic,
+            50,
+            format!("{prefix}Uses mshta remote script execution LOLBin"),
+        ));
+    }
+
+    // 3. Disabling Windows Defender / tampering with AV exclusions.
+    let tampers_av = (lower.contains("set-mppreference") && lower.contains("disablerealtimemonitoring"))
+        || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
+        || (lower.contains("amsiutils") && lower.contains("setvalue"));
+    if tampers_av {
+        out.push(Finding::new(
+            "SCRIPT.AV_TAMPER",
+            Category::ScriptHeuristic,
+            60,
+            format!("{prefix}Attempts to disable real-time AV protection, add exclusions, or patch AMSI"),
+        ));
+    }
+
+    // 4. Hidden / bypassed PowerShell invocation flags stacked together.
+    let ps_evasion_flags = [
+        "-enc",
+        "-encodedcommand",
+        "-w hidden",
+        "-windowstyle hidden",
+        "-ep bypass",
+        "-executionpolicy bypass",
+        "-nop",
+        "-noprofile",
+    ]
+    .iter()
+    .filter(|f| lower.contains(**f))
+    .count();
+    if ps_evasion_flags >= 2 {
+        out.push(Finding::new(
+            "SCRIPT.PS_EVASION_FLAGS",
+            Category::ScriptHeuristic,
+            35,
+            format!("{prefix}Stacks {ps_evasion_flags} PowerShell stealth/bypass flags"),
+        ));
+    }
+
+    // 5. Persistence mechanisms.
+    let persistence = lower.contains("currentversion\\run")
+        || (lower.contains("schtasks") && lower.contains("/create"))
+        || lower.contains("commandlineeventconsumer");
+    if persistence {
+        out.push(Finding::new(
+            "SCRIPT.PERSISTENCE",
+            Category::ScriptHeuristic,
+            25,
+            format!("{prefix}Contains persistence setup (Run key, Scheduled Task, or WMI consumer)"),
+        ));
+    }
+
+    // 6. Heavy character-code or backtick obfuscation.
+    let backticks = lower.bytes().filter(|&b| b == b'`').count();
+    if backticks >= 12 {
+        out.push(Finding::new(
+            "SCRIPT.BACKTICK_OBFUSCATION",
+            Category::ScriptHeuristic,
+            25,
+            format!("{prefix}Heavy PowerShell backtick obfuscation ({backticks} backticks)"),
+        ));
+    }
+}
+
+fn looks_like_text(data: &[u8]) -> bool {
+    let sample = &data[..data.len().min(4096)];
+    if sample.is_empty() {
+        return false;
+    }
+    let non_text = sample
+        .iter()
+        .filter(|&&b| b == 0 || (b < 0x09) || (b > 0x0D && b < 0x20))
+        .count();
+    (non_text * 20) < sample.len()
+}
+
+fn ext_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+}
+
+/// Finds Base64-like tokens (>= 24 chars) and decodes UTF-16LE (PowerShell -enc) or UTF-8 text.
+pub(crate) fn extract_decoded_base64(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() && results.len() < 8 {
+        if is_b64_char(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && (is_b64_char(bytes[i]) || bytes[i] == b'=') {
+                i += 1;
+            }
+            let len = i - start;
+            if (24..=16384).contains(&len) && len % 4 == 0 {
+                if let Some(raw) = decode_base64(&bytes[start..i]) {
+                    if let Some(decoded_str) = bytes_to_readable_script(&raw) {
+                        results.push(decoded_str);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    results
+}
+
+fn is_b64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    for chunk in input.chunks_exact(4) {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn bytes_to_readable_script(raw: &[u8]) -> Option<String> {
+    if raw.len() < 8 {
+        return None;
+    }
+    // Check UTF-16LE (PowerShell -EncodedCommand format: every odd byte is mostly 0x00).
+    if raw.len() % 2 == 0 {
+        let zeros = raw.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        if zeros * 4 >= raw.len() {
+            let u16s: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let s = String::from_utf16_lossy(&u16s);
+            if s.chars().filter(|c| c.is_ascii_graphic() || c.is_whitespace()).count() * 10
+                >= s.len() * 8
+            {
+                return Some(s);
+            }
+        }
+    }
+    // Otherwise check UTF-8 / ASCII.
+    if looks_like_text(raw) {
+        return Some(String::from_utf8_lossy(raw).into_owned());
+    }
+    None
+}

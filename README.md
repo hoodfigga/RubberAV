@@ -1,0 +1,149 @@
+<p align="center">
+  <img src="assets/banner.png" alt="Rubber Antivirus Banner" width="100%" />
+</p>
+
+# Rubber
+
+Rubber is an open-source, user-mode Windows antivirus written in Rust. It operates without a kernel driver so users can build and run it on standard Windows systems with Secure Boot enabled.
+
+## Overview
+
+Rubber combines static analysis, incremental caching, cryptographic signature verification, behavioral process/network monitoring, ransomware recovery, and encrypted quarantine in a single native executable.
+
+### Components
+
+| Module | File | Function |
+| :--- | :--- | :--- |
+| Static & Streaming Scanner | `src/scanner.rs`, `src/signatures.rs` | Multi-threaded file walker, SHA-256 matching, SIMD Aho-Corasick pattern matching, and 64 KiB streaming for files over 32 MiB. |
+| PE Structural Analyzer | `src/pe.rs` | Bounds-checked PE32/PE32+ parser evaluating executable-section Shannon entropy, packer section names, RWX sections, entry-point anomalies, and multi-API import combinations (injection, hollowing, keylogging, non-CRT anti-debugging). |
+| Script & Spoof Analyzer | `src/script.rs` | Detects Unicode RLO (`U+202E`) filenames, double extensions, PE-as-document masquerading, PowerShell/LOLBin download cradles, shadow-copy deletion, AV tampering, and UTF-16LE/UTF-8 Base64 payloads. |
+| Archive Guard | `src/archive.rs` | Recursive ZIP and GZIP inspection with depth (`5`), entry count (`256`), byte (`32 MiB` / `64 MiB`), and decompression ratio (`100x`) limits to prevent zip bombs. |
+| NTFS Cache & Trust | `src/cache.rs`, `src/trust.rs` | Persistent `redb` verdict cache keyed by NTFS `(volume_serial, file_index)` and validated against `mtime`, file size, and active rules version. Verifies embedded and Windows `.cat` catalog Authenticode signatures via `WinVerifyTrust` and flags tampered signatures (`TRUST_E_BAD_DIGEST`). |
+| External Rules & Feeds | `src/rules.rs` | Loads `.rules` packs (`hash`, `pattern`, `hex`, `ip`) with optional Ed25519 signature verification (`ed25519-dalek`) and imports large SHA-256 CSV/text feeds into a constant-RAM `redb` store. Cache entries invalidate automatically when rules change. |
+| Quarantine & Exclusions | `src/quarantine.rs`, `src/exclusions.rs` | Encrypts isolated files at rest with ChaCha20-Poly1305 AEAD (`*.rqv`) using a DPAPI-sealed master key, verifies integrity before restore, supports 30-day retention purge, and enforces SHA-256 and boundary-checked path exclusions (rejecting drive roots and wildcards). |
+| Real-Time File Shield | `src/watcher.rs` | Overlapped `ReadDirectoryChangesW` directory watcher with write-completion debouncing (`150 ms` default), transient lock retries, and optional auto-quarantine. |
+| Behavioral Monitor | `src/behavior.rs`, `src/etw.rs` | Tracks process creation, parent-child chains, and command lines via `CreateToolhelp32Snapshot` and `NtQueryInformationProcess(ProcessCommandLineInformation)`, watches `HKCU\...\Run` and `RunOnce` with `RegNotifyChangeKeyValue`, audits Scheduled Task XML files, and optionally subscribes to real-time ETW (`Microsoft-Windows-Kernel-Process`, `Microsoft-Windows-PowerShell` Event 4104) when elevated. |
+| Network Auditor | `src/network.rs` | Maps active IPv4 TCP connections to owning PIDs via `GetExtendedTcpTable` and flags external connections from LOLBins, drop-zone executables, suspicious ports, or blocked IP rules. |
+| Ransomware Guard | `src/ransomware.rs` | Plants hidden canary files, stores gzip-compressed document snapshots in `redb`, detects canary tampering, high-entropy overwrite bursts, and mass ransomware-extension renames, optionally suspends locking processes via Windows Restart Manager (`RmGetList`) + `NtSuspendProcess`, and rolls back damaged files. |
+| Hardening, Service & UI | `src/hardening.rs`, `src/service.rs`, `src/dashboard.rs` | Seals keys and binary integrity manifests with Windows DPAPI, restricts `%LOCALAPPDATA%\Rubber` NTFS ACLs to `SYSTEM`, `Administrators`, and the current user SID, supports native Windows Service registration (`RubberAV`), and serves a localhost-only (`127.0.0.1`) HTTP dashboard with a per-session `X-Rubber-Token` CSRF header. |
+
+## Measured Performance
+
+Measured on Windows x64 (`8` worker threads) scanning a directory of `1,060` files (`271.31 MiB`, including `54` signed PE binaries):
+
+| Operation | Result |
+| :--- | :--- |
+| Cold scan (SHA-256 + patterns + PE heuristics + `WinVerifyTrust` + cache write) | `276.9 ms` (`979.9 MiB/s`) |
+| Warm rescan (NTFS File ID cache hits) | `11.1 ms` (`24,363.6 MiB/s` effective) |
+| Live process and `HKCU` Run-key audit (`171` to `181` processes) | `6.7 ms` to `7.7 ms` |
+| Live IPv4 TCP connection audit (`114` entries) | `7.9 ms` |
+| Automated integration test suite (`22` tests) | `1.19 s` |
+
+## Build and Test
+
+### Prerequisites
+
+- Windows 10 or 11 (x64)
+- Rust toolchain (`stable-x86_64-pc-windows-gnu` or `stable-x86_64-pc-windows-msvc`)
+
+### Commands
+
+```powershell
+cargo test
+cargo build --release
+.\target\release\rubber.exe selftest
+```
+
+All tests use benign synthetic fixtures (EICAR decoded in memory, synthetic PE64 headers, benign PowerShell Base64 strings, synthetic zip bomb, and isolated temp directories). No live malware is required or included.
+
+## CLI Reference
+
+```powershell
+# Unified real-time protection (file shield + behavior monitor + ransomware guard + localhost UI)
+rubber protect --quarantine --freeze --ui 17890
+
+# On-demand directory or file scan
+rubber scan "C:\path\to\target" --quarantine --rules "rules"
+
+# Individual real-time monitors and one-shot audits
+rubber watch "C:\Users\You\Downloads" --quarantine
+rubber monitor --interval-ms 200
+rubber ps
+rubber net
+rubber tasks
+
+# External rules, Ed25519 signing, and SHA-256 threat feed import
+rubber rules list
+rubber rules keygen ".\keys"
+rubber rules sign ".\rules\example.rules" --key ".\keys\rules_signing.key"
+rubber rules verify ".\rules\example.rules" --pubkey ".\keys\rules_public.key"
+rubber rules import-csv ".\feed.csv" --source malwarebazaar
+
+# Quarantine, ransomware recovery, and exclusions
+rubber quarantine list
+rubber quarantine restore <id>
+rubber quarantine delete <id>
+rubber quarantine purge --days 30
+rubber recover list
+rubber recover rollback
+rubber exclude list
+rubber exclude add-path "C:\dev\trusted_dir"
+rubber exclude add-hash <64-char-sha256>
+rubber exclude remove <path_or_sha256>
+
+# Windows Service management (install/uninstall/start/stop require Administrator)
+rubber service status
+rubber service install
+rubber service start
+rubber service stop
+rubber service uninstall
+
+# Localhost web dashboard and system health / ACL hardening
+rubber ui --port 17890
+rubber doctor --harden
+```
+
+## External Rule Format
+
+Place `.rules` files in `%LOCALAPPDATA%\Rubber\rules\` or pass `--rules <dir>` (and optionally `--pubkey <key>` to require valid Ed25519 `.sig` files):
+
+```text
+# Comment lines start with #
+hash <64-hex-sha256> <rule_id> | <description>
+pattern <score:1-100> <rule_id> <ascii-pattern> | <description>
+hex <score:1-100> <rule_id> <hex-bytes> | <description>
+ip <score:1-100> <rule_id> <ipv4> | <description>
+```
+
+## Scoring
+
+Every finding contributes an explicit score (`0` to `100` clamped):
+
+- `0-29`: `CLEAN`
+- `30-69`: `SUSPICIOUS` (reported, never auto-quarantined)
+- `70-100`: `MALICIOUS` (eligible for auto-quarantine when `--quarantine` is enabled)
+
+Exact signature hits are never suppressed by Authenticode verification.
+
+## User-Mode Limitations
+
+Because Rubber does not install a signed kernel driver:
+
+- Real-time file monitoring (`ReadDirectoryChangesW`) is asynchronous and reacts after a file write completes rather than blocking `CreateFile` synchronously in Ring 0.
+- Non-admin process monitoring snapshots every `200 ms`; processes that start and exit faster can be missed unless elevated ETW is active.
+- Reading `C:\Windows\System32\Tasks` and subscribing to real-time ETW sessions require Administrator privileges.
+- Non-admin verdict caching validates `(volume_serial, file_index, mtime, file_size)` rather than NTFS USN records.
+- Running as a standard user cannot prevent an already-elevated Administrator process from terminating Rubber; installing as a `LOCAL SYSTEM` service (`rubber service install`) protects against non-admin tampering.
+- Kernel rootkit, UEFI firmware, and transparent TLS interception are out of scope for user-mode.
+
+## Assets
+
+Application icon and branding assets are stored in `assets/`:
+
+- `assets/banner.png`
+- `assets/icon.png`
+- `assets/rubber.ico`
+
+## License
+
+MIT License. See `LICENSE`.
