@@ -53,20 +53,20 @@ use crate::wfp::{WfpBlocker, WfpRuleRecord};
 
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
-// RubberAV Modern Yellow-on-Obsidian design tokens.
-const BG_CANVAS: Color32 = Color32::from_rgb(10, 13, 19);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 18, 26);
-const BG_CARD: Color32 = Color32::from_rgb(20, 25, 36);
-const BG_CARD_ALT: Color32 = Color32::from_rgb(26, 33, 47);
-const BG_HOVER: Color32 = Color32::from_rgb(32, 40, 56);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 44, 61);
-const BORDER_BRIGHT: Color32 = Color32::from_rgb(55, 68, 92);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 249);
-const TEXT_MUTED: Color32 = Color32::from_rgb(138, 151, 173);
-const TEXT_DIM: Color32 = Color32::from_rgb(92, 105, 128);
-const YELLOW: Color32 = Color32::from_rgb(245, 196, 0);
-const YELLOW_SOFT: Color32 = Color32::from_rgb(44, 37, 14);
-const YELLOW_BORDER: Color32 = Color32::from_rgb(138, 111, 18);
+// RubberAV Modern Yellow-on-Obsidian design tokens (matched to assets/banner.png & icon.png).
+const BG_CANVAS: Color32 = Color32::from_rgb(12, 17, 23);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(15, 20, 27);
+const BG_CARD: Color32 = Color32::from_rgb(20, 26, 36);
+const BG_CARD_ALT: Color32 = Color32::from_rgb(26, 34, 46);
+const BG_HOVER: Color32 = Color32::from_rgb(32, 41, 56);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 44, 59);
+const BORDER_BRIGHT: Color32 = Color32::from_rgb(56, 69, 92);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 245, 250);
+const TEXT_MUTED: Color32 = Color32::from_rgb(142, 154, 174);
+const TEXT_DIM: Color32 = Color32::from_rgb(94, 106, 126);
+const YELLOW: Color32 = Color32::from_rgb(253, 207, 0);
+const YELLOW_SOFT: Color32 = Color32::from_rgb(45, 38, 12);
+const YELLOW_BORDER: Color32 = Color32::from_rgb(146, 118, 14);
 const GREEN: Color32 = Color32::from_rgb(56, 193, 114);
 const GREEN_SOFT: Color32 = Color32::from_rgb(16, 42, 30);
 const RED: Color32 = Color32::from_rgb(244, 88, 82);
@@ -846,11 +846,15 @@ impl RubberApp {
         let pulse = (self.started_at.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-            draw_rubber_shield(ui.painter(), rect, self.shields.is_some(), pulse * 0.5);
+            draw_rubber_shield(ui.painter(), rect, self.shields.is_some(), pulse * 0.5, BG_SIDEBAR);
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("RUBBERAV").size(18.0).strong().color(YELLOW).extra_letter_spacing(1.5));
-                ui.label(RichText::new("Endpoint Security  v1.4").size(11.0).color(TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(RichText::new("Rubber").size(19.0).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new("AV").size(19.0).strong().color(YELLOW));
+                });
+                ui.label(RichText::new("Built in Rust  •  v1.4.0").size(11.0).color(TEXT_MUTED));
             });
         });
         ui.add_space(14.0);
@@ -972,7 +976,7 @@ impl RubberApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (shield_rect, _) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::hover());
-                    draw_rubber_shield(ui.painter(), shield_rect, armed, pulse);
+                    draw_rubber_shield(ui.painter(), shield_rect, armed, pulse, BG_CARD);
                     ui.add_space(16.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -1848,13 +1852,15 @@ fn draw_nav_icon(painter: &egui::Painter, r: Rect, tab: Tab, color: Color32) {
         Tab::Overview => {
             let pts = vec![
                 Pos2::new(c.x, c.y - s),
-                Pos2::new(c.x + s * 0.85, c.y - s * 0.45),
-                Pos2::new(c.x + s * 0.65, c.y + s * 0.35),
+                Pos2::new(c.x + s * 0.82, c.y - s * 0.55),
+                Pos2::new(c.x + s * 0.72, c.y + s * 0.25),
                 Pos2::new(c.x, c.y + s),
-                Pos2::new(c.x - s * 0.65, c.y + s * 0.35),
-                Pos2::new(c.x - s * 0.85, c.y - s * 0.45),
+                Pos2::new(c.x - s * 0.72, c.y + s * 0.25),
+                Pos2::new(c.x - s * 0.82, c.y - s * 0.55),
             ];
             painter.add(egui::Shape::closed_line(pts, st));
+            painter.line_segment([Pos2::new(c.x - s * 0.32, c.y + s * 0.02), Pos2::new(c.x - s * 0.05, c.y + s * 0.30)], st);
+            painter.line_segment([Pos2::new(c.x - s * 0.05, c.y + s * 0.30), Pos2::new(c.x + s * 0.62, c.y - s * 0.36)], st);
         }
         Tab::Scanner => {
             let ctr = Pos2::new(c.x - s * 0.15, c.y - s * 0.15);
@@ -2005,39 +2011,42 @@ fn severity_colors(sev: &str) -> (Color32, Color32) {
 }
 
 /// Draws RubberAV's geometric split-shield emblem cleanly at any DPI using `egui::Painter`.
-fn draw_rubber_shield(painter: &egui::Painter, rect: Rect, armed: bool, pulse: f32) {
+/// Draws RubberAV's solid `#FDCF00` checkmark-shield emblem matching `assets/icon.png` at any DPI.
+fn draw_rubber_shield(painter: &egui::Painter, rect: Rect, armed: bool, pulse: f32, cut_bg: Color32) {
     let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.43;
-    let accent = if armed { GREEN } else { YELLOW };
+    let r = rect.width().min(rect.height()) * 0.44;
     if armed {
-        let outer_a = (16.0 + pulse * 24.0) as u8;
-        let ring_a = (38.0 + pulse * 48.0) as u8;
-        painter.circle_filled(c, r * (1.16 + pulse * 0.08), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), outer_a));
-        painter.circle_stroke(c, r * (1.06 + pulse * 0.05), Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), ring_a)));
-    } else {
-        painter.circle_filled(c, r * 1.12, Color32::from_rgba_unmultiplied(YELLOW.r(), YELLOW.g(), YELLOW.b(), 14));
+        let ring_a = (55.0 + pulse * 65.0) as u8;
+        painter.circle_stroke(
+            c,
+            r * (1.12 + pulse * 0.05),
+            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), ring_a)),
+        );
     }
-    let pts = vec![
-        Pos2::new(c.x, c.y - r),
-        Pos2::new(c.x + r * 0.82, c.y - r * 0.56),
+    // Smooth tapered shield silhouette matching `assets/icon.png`.
+    let shield_pts = vec![
+        Pos2::new(c.x, c.y - r * 0.98),
+        Pos2::new(c.x + r * 0.78, c.y - r * 0.62),
+        Pos2::new(c.x + r * 0.78, c.y - r * 0.04),
         Pos2::new(c.x + r * 0.68, c.y + r * 0.34),
-        Pos2::new(c.x, c.y + r),
+        Pos2::new(c.x + r * 0.42, c.y + r * 0.70),
+        Pos2::new(c.x, c.y + r * 0.98),
+        Pos2::new(c.x - r * 0.42, c.y + r * 0.70),
         Pos2::new(c.x - r * 0.68, c.y + r * 0.34),
-        Pos2::new(c.x - r * 0.82, c.y - r * 0.56),
+        Pos2::new(c.x - r * 0.78, c.y - r * 0.04),
+        Pos2::new(c.x - r * 0.78, c.y - r * 0.62),
     ];
-    painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgb(16, 20, 30), Stroke::new(2.2_f32, YELLOW)));
-    let left_half = vec![
-        Pos2::new(c.x, c.y - r * 0.78),
-        Pos2::new(c.x, c.y + r * 0.78),
-        Pos2::new(c.x - r * 0.52, c.y + r * 0.25),
-        Pos2::new(c.x - r * 0.62, c.y - r * 0.44),
-    ];
-    painter.add(egui::Shape::convex_polygon(left_half, YELLOW, Stroke::NONE));
-    if armed {
-        let (p1, p2, p3) = (Pos2::new(c.x + r * 0.14, c.y + r * 0.02), Pos2::new(c.x + r * 0.30, c.y + r * 0.20), Pos2::new(c.x + r * 0.56, c.y - r * 0.20));
-        painter.line_segment([p1, p2], Stroke::new(2.5_f32, GREEN));
-        painter.line_segment([p2, p3], Stroke::new(2.5_f32, GREEN));
-    }
+    painter.add(egui::Shape::convex_polygon(shield_pts, YELLOW, Stroke::NONE));
+
+    // Bold negative-space checkmark slicing cleanly out through the upper-right shield edge.
+    let w = (r * 0.23).max(2.2);
+    let p_left = Pos2::new(c.x - r * 0.36, c.y - r * 0.02);
+    let p_mid = Pos2::new(c.x - r * 0.08, c.y + r * 0.26);
+    let p_out = Pos2::new(c.x + r * 0.80, c.y - r * 0.62);
+    let cut = Stroke::new(w, cut_bg);
+    painter.line_segment([p_left, p_mid], cut);
+    painter.line_segment([p_mid, p_out], cut);
+    painter.circle_filled(p_mid, w * 0.50, cut_bg);
 }
 
 /// Opens a native Windows Explorer folder picker dialog (`SHBrowseForFolderW`).

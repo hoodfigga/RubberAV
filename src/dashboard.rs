@@ -540,21 +540,22 @@ fn build_exclusions_json(excl_path: &Path) -> String {
 
 fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body.as_bytes());
 }
 
-const DASHBOARD_HTML: &str = r#"<!doctype html>
+const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>RubberAV Dashboard</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230C1117'/%3E%3Cpath d='M32 8L53 18V33C53 45 44 53 32 58C20 53 11 45 11 33V18Z' fill='%23FDCF00'/%3E%3Cpath d='M21 32L29 40L56 13' fill='none' stroke='%230C1117' stroke-width='6.5' stroke-linecap='butt' stroke-linejoin='miter'/%3E%3C/svg%3E" />
 <style>
-  :root { --bg:#121418; --card:#181b21; --border:#2b303a; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#f5c400; --bad:#f85149; --accent:#f5c400; }
+  :root { --bg:#0c1117; --card:#141a24; --border:#232c3b; --fg:#f2f5fa; --muted:#8e9aae; --ok:#38c172; --warn:#fdcf00; --bad:#f45852; --accent:#fdcf00; }
   * { box-sizing:border-box; font-family: system-ui,-apple-system,Segoe UI,sans-serif; }
   body { margin:0; background:var(--bg); color:var(--fg); padding:24px; max-width:1180px; margin-inline:auto; }
   header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:14px; margin-bottom:20px; }
@@ -582,7 +583,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <header>
-  <h1>RubberAV <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.4.0 &middot; Localhost Console</span></h1>
+  <h1 style="display:flex;align-items:center;gap:10px;">
+    <svg width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M32 6L55 17V33C55 46 45 54 32 60C19 54 9 46 9 33V17Z" fill="#FDCF00"/>
+      <path d="M20 32L29 41L58 12" fill="none" stroke="#0C1117" stroke-width="7" stroke-linecap="butt" stroke-linejoin="miter"/>
+    </svg>
+    <span>Rubber<span style="color:var(--accent);">AV</span></span>
+    <span style="color:var(--muted);font-weight:400;font-size:13px;">v1.4.0 &middot; Built in Rust</span>
+  </h1>
   <span class="pill" id="liveBadge">SHIELD ONLINE</span>
 </header>
 
@@ -683,4 +691,4 @@ setInterval(refresh, 2000);
 </script>
 </body>
 </html>
-"#;
+"##;
