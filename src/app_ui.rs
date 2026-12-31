@@ -259,7 +259,6 @@ struct RubberApp {
     tray_rx: Receiver<TrayCmd>,
     armed_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
-    minimized_hint_shown: bool,
     pending_initial_hide_frames: u8,
 }
 
@@ -359,7 +358,6 @@ impl RubberApp {
             tray_rx,
             armed_flag,
             quit_flag,
-            minimized_hint_shown: false,
             pending_initial_hide_frames: if start_visible { 0 } else { 3 },
         };
         app.refresh_local_stores();
@@ -855,12 +853,6 @@ impl eframe::App for RubberApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             hide_main_window();
-            if !self.minimized_hint_shown {
-                self.minimized_hint_shown = true;
-                if let Some(ref tray) = self.tray {
-                    tray.show_minimized_balloon();
-                }
-            }
         }
         if self.shields.is_some() || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules || self.busy_feeds {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -2241,8 +2233,6 @@ const WM_TRAY_UPDATE_TIP: u32 = 0x8002;
 const WM_TRAY_STOP: u32 = 0x8003;
 #[cfg(windows)]
 const WM_TRAY_WAKE_EXISTING: u32 = 0x8004;
-#[cfg(windows)]
-const WM_TRAY_MIN_BALLOON: u32 = 0x8005;
 
 #[cfg(windows)]
 struct TraySharedState {
@@ -2372,20 +2362,6 @@ impl TrayHost {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     self.hwnd as _,
                     WM_TRAY_UPDATE_TIP,
-                    0,
-                    0,
-                );
-            }
-        }
-    }
-
-    fn show_minimized_balloon(&self) {
-        #[cfg(windows)]
-        if self.hwnd != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    self.hwnd as _,
-                    WM_TRAY_MIN_BALLOON,
                     0,
                     0,
                 );
@@ -2643,15 +2619,6 @@ unsafe extern "system" fn tray_wnd_proc(
             return Some(0);
         } else if msg == WM_TRAY_UPDATE_TIP {
             let nid = build_nid(hwnd, state.hicon, state.armed.load(Ordering::Relaxed), None);
-            unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
-            return Some(0);
-        } else if msg == WM_TRAY_MIN_BALLOON {
-            let nid = build_nid(
-                hwnd,
-                state.hicon,
-                state.armed.load(Ordering::Relaxed),
-                Some(("RubberAV Minimized", "Still running in the system tray. Click the shield icon to open.")),
-            );
             unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             return Some(0);
         } else if msg == WM_TRAY_STOP {
