@@ -528,7 +528,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Rubber AV Dashboard</title>
+<title>RubberAV Dashboard</title>
 <style>
   :root { --bg:#121418; --card:#181b21; --border:#2b303a; --fg:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#f5c400; --bad:#f85149; --accent:#f5c400; }
   * { box-sizing:border-box; font-family: system-ui,-apple-system,Segoe UI,sans-serif; }
@@ -558,7 +558,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Rubber Antivirus <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.4.0 &middot; Localhost Console</span></h1>
+  <h1>RubberAV <span style="color:var(--muted);font-weight:400;font-size:14px;">v1.4.0 &middot; Localhost Console</span></h1>
   <span class="pill" id="liveBadge">SHIELD ONLINE</span>
 </header>
 

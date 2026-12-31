@@ -168,7 +168,7 @@ pub fn launch_desktop_app(paths: AppPaths, auto_arm: bool) -> Result<(), String>
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rubber Antivirus  v1.4.0")
+            .with_title("RubberAV  v1.4.0")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([920.0, 620.0])
             .with_icon(Arc::new(icon)),
@@ -177,7 +177,7 @@ pub fn launch_desktop_app(paths: AppPaths, auto_arm: bool) -> Result<(), String>
     };
 
     eframe::run_native(
-        "Rubber Antivirus",
+        "RubberAV",
         options,
         Box::new(move |cc| Ok(Box::new(RubberApp::new(cc, paths, auto_arm)))),
     )
@@ -1045,11 +1045,11 @@ impl RubberApp {
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("RUBBER")
-                        .size(19.0)
+                    RichText::new("RUBBERAV")
+                        .size(18.5)
                         .strong()
                         .color(YELLOW)
-                        .extra_letter_spacing(1.4),
+                        .extra_letter_spacing(1.2),
                 );
                 ui.label(RichText::new("User-Mode AV  v1.4.0").size(11.0).color(TEXT_MUTED));
             });
@@ -1417,12 +1417,12 @@ impl RubberApp {
                 ui.add(edit);
 
                 if secondary_button(ui, "Browse Folder...").clicked() {
-                    if let Some(p) = pick_folder_dialog("Select folder to scan with Rubber") {
+                    if let Some(p) = pick_folder_dialog("Select folder to scan with RubberAV") {
                         self.scan_target = p.display().to_string();
                     }
                 }
                 if secondary_button(ui, "Browse File...").clicked() {
-                    if let Some(p) = pick_file_dialog("Select file to scan with Rubber") {
+                    if let Some(p) = pick_file_dialog("Select file to scan with RubberAV") {
                         self.scan_target = p.display().to_string();
                     }
                 }

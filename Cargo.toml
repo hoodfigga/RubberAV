@@ -3,7 +3,7 @@ name = "rubber"
 version = "1.4.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Rubber: clean-room, user-mode Windows antivirus engine in Rust"
+description = "RubberAV: clean-room, user-mode Windows antivirus engine in Rust"
 
 [dependencies]
 aho-corasick = "1"

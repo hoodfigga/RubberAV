@@ -869,7 +869,7 @@ fn dashboard_serves_ui_enforces_csrf_and_scans_via_api() {
     // 1. GET / serves dashboard HTML.
     let home = send_http("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(home.starts_with("HTTP/1.1 200 OK"));
-    assert!(home.contains("Rubber Antivirus"));
+    assert!(home.contains("RubberAV"));
 
     // 2. GET /api/status returns valid JSON counters.
     let st = send_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Rubber Antivirus Banner" width="100%" />
+  <img src="assets/banner.png" alt="RubberAV Banner" width="100%" />
 </p>
 
-# Rubber
+# RubberAV
 
-Rubber is an open-source, user-mode Windows antivirus written in Rust. It operates without a kernel driver so users can build and run it on standard Windows systems with Secure Boot enabled.
+RubberAV is an open-source, user-mode Windows antivirus written in Rust. It operates without a kernel driver so users can build and run it on standard Windows systems with Secure Boot enabled. The CLI binary is named `rubber`.
 
 ## Overview
 
-Rubber combines static analysis, incremental caching, cryptographic signature verification, behavioral process/network monitoring, ransomware recovery, and encrypted quarantine in a single native executable.
+RubberAV combines static analysis, incremental caching, cryptographic signature verification, behavioral process/network monitoring, ransomware recovery, and encrypted quarantine in a single native executable.
 
 ### Components
 
@@ -144,7 +144,7 @@ Exact signature hits are never suppressed by Authenticode verification.
 
 ## User-Mode Limitations
 
-Because Rubber does not install a signed kernel driver:
+Because RubberAV does not install a signed kernel driver:
 
 - Real-time file monitoring (`ReadDirectoryChangesW`) is asynchronous and reacts after a file write completes rather than blocking `CreateFile` synchronously in Ring 0.
 - Non-admin process monitoring snapshots every `200 ms`; processes that start and exit faster can be missed unless elevated ETW is active.
@@ -163,7 +163,7 @@ Application icon and branding assets are stored in `assets/`:
 
 ## License
 
-Rubber is dual-licensed:
+RubberAV is dual-licensed:
 
 - Open-source use: GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE). Any modified version or derivative work (including network/hosted deployments) must also be released under AGPL-3.0.
 - Commercial licensing: Commercial distribution, closed-source embedding, or paid resale requires a separate commercial license from the copyright holder.

@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Rubber v1.4.0 (Open-source user-mode Windows antivirus)\n\
+        "RubberAV v1.4.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
            rubber app [--arm]   (launch standalone native desktop application dialog)\n  \
            rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--wfp-block] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
@@ -1377,7 +1377,7 @@ fn run_recover(args: &[String]) -> ExitCode {
 fn run_doctor(args: &[String]) -> ExitCode {
     let apply_harden = args.iter().any(|a| a == "--harden");
     let data_dir = default_data_dir();
-    println!("Rubber Health & Hardening Doctor\n================================");
+    println!("RubberAV Health & Hardening Doctor\n==================================");
     println!("Data directory  : {}", data_dir.display());
 
     if apply_harden {
