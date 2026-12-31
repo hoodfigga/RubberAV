@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 
 use crate::behavior::{
@@ -38,7 +38,10 @@ use crate::ransomware::{
     default_protected_user_dirs, BackupEntry, BackupVault, RansomwareConfig, RansomwareGuard,
     RansomwareGuardHandle,
 };
-use crate::rules::{load_rules_dir, test_rules_dir, HashFeedDb, LoadedRulePack, RuleTestReport};
+use crate::rules::{
+    load_rules_dir, test_rules_dir, update_open_threat_feeds, FeedUpdateReport, HashFeedDb,
+    LoadedRulePack, RuleTestReport,
+};
 use crate::scanner::{ScanConfig, ScanEngine};
 use crate::service::query_service_status;
 use crate::util::is_unc_or_device_path;
@@ -50,22 +53,26 @@ use crate::wfp::{WfpBlocker, WfpRuleRecord};
 
 const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
-// RubberAV Yellow-on-Obsidian design tokens.
-const BG_CANVAS: Color32 = Color32::from_rgb(12, 15, 20);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(16, 20, 28);
-const BG_CARD: Color32 = Color32::from_rgb(22, 27, 37);
-const BG_CARD_ALT: Color32 = Color32::from_rgb(28, 34, 47);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(39, 47, 63);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 240, 248);
-const TEXT_MUTED: Color32 = Color32::from_rgb(142, 154, 175);
+// RubberAV Modern Yellow-on-Obsidian design tokens.
+const BG_CANVAS: Color32 = Color32::from_rgb(10, 13, 19);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 18, 26);
+const BG_CARD: Color32 = Color32::from_rgb(20, 25, 36);
+const BG_CARD_ALT: Color32 = Color32::from_rgb(26, 33, 47);
+const BG_HOVER: Color32 = Color32::from_rgb(32, 40, 56);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 44, 61);
+const BORDER_BRIGHT: Color32 = Color32::from_rgb(55, 68, 92);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 249);
+const TEXT_MUTED: Color32 = Color32::from_rgb(138, 151, 173);
+const TEXT_DIM: Color32 = Color32::from_rgb(92, 105, 128);
 const YELLOW: Color32 = Color32::from_rgb(245, 196, 0);
-const YELLOW_SOFT: Color32 = Color32::from_rgb(46, 39, 15);
-const GREEN: Color32 = Color32::from_rgb(63, 185, 80);
-const GREEN_SOFT: Color32 = Color32::from_rgb(18, 43, 27);
-const RED: Color32 = Color32::from_rgb(248, 81, 73);
-const RED_SOFT: Color32 = Color32::from_rgb(52, 21, 24);
-const SKY: Color32 = Color32::from_rgb(88, 166, 255);
-const SKY_SOFT: Color32 = Color32::from_rgb(21, 35, 54);
+const YELLOW_SOFT: Color32 = Color32::from_rgb(44, 37, 14);
+const YELLOW_BORDER: Color32 = Color32::from_rgb(138, 111, 18);
+const GREEN: Color32 = Color32::from_rgb(56, 193, 114);
+const GREEN_SOFT: Color32 = Color32::from_rgb(16, 42, 30);
+const RED: Color32 = Color32::from_rgb(244, 88, 82);
+const RED_SOFT: Color32 = Color32::from_rgb(50, 20, 24);
+const SKY: Color32 = Color32::from_rgb(86, 168, 255);
+const SKY_SOFT: Color32 = Color32::from_rgb(19, 34, 54);
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -151,6 +158,7 @@ enum WorkerMsg {
     PsAuditDone(Result<PsAuditResult, String>),
     NetAuditDone(Result<NetAuditResult, String>),
     RulesTestDone(Result<RuleTestReport, String>),
+    FeedUpdateDone(Result<FeedUpdateReport, String>),
     DoctorDone(DoctorSnapshot),
     RollbackDone(Result<Vec<PathBuf>, String>),
 }
@@ -160,9 +168,9 @@ pub fn launch_desktop_app(paths: AppPaths, auto_arm: bool) -> Result<(), String>
     let icon = egui::IconData { rgba: ICON_64_RGBA.to_vec(), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RubberAV  v1.4.0")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_title("RubberAV v1.4.0")
+            .with_inner_size([1240.0, 790.0])
+            .with_min_inner_size([960.0, 640.0])
             .with_icon(Arc::new(icon)),
         centered: true,
         ..Default::default()
@@ -198,6 +206,8 @@ struct RubberApp {
     busy_ps: bool,
     busy_net: bool,
     busy_rules: bool,
+    busy_feeds: bool,
+    feed_hash_count: u64,
     scan_target: String,
     scan_use_cache: bool,
     scan_verify_sigs: bool,
@@ -232,7 +242,7 @@ impl RubberApp {
             .exists()
             .then(|| HashFeedDb::open(&paths.feed_db_path).ok().map(Arc::new))
             .flatten();
-        let feed_gen = feed_db.as_ref().map(|f| f.count_and_generation().1).unwrap_or(0);
+        let (feed_hash_count, feed_gen) = feed_db.as_ref().map(|f| f.count_and_generation()).unwrap_or((0, 0));
         let loaded_pack = load_rules_dir(&paths.rules_dir, None, feed_gen).unwrap_or_default();
         let engine = Arc::new(ScanEngine::with_rules(loaded_pack.clone(), feed_db));
         let shared_vault = QuarantineVault::open(&paths.vault_dir).ok().map(Arc::new);
@@ -273,6 +283,8 @@ impl RubberApp {
             busy_ps: false,
             busy_net: false,
             busy_rules: false,
+            busy_feeds: false,
+            feed_hash_count,
             scan_target,
             scan_use_cache: true,
             scan_verify_sigs: true,
@@ -577,6 +589,29 @@ impl RubberApp {
         thread::spawn(move || { let _ = tx.send(WorkerMsg::RulesTestDone(test_rules_dir(&rules_dir, None))); });
     }
 
+    fn spawn_feed_update(&mut self) {
+        if self.busy_feeds { return; }
+        self.busy_feeds = true;
+        let (tx, rdir, fdb) = (self.tx.clone(), self.paths.rules_dir.clone(), self.paths.feed_db_path.clone());
+        let key = std::env::var("ABUSECH_AUTH_KEY").ok();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::FeedUpdateDone(update_open_threat_feeds(&rdir, &fdb, key.as_deref())));
+        });
+    }
+
+    fn reload_engine_rules(&mut self) {
+        let feed_db = self
+            .paths
+            .feed_db_path
+            .exists()
+            .then(|| HashFeedDb::open(&self.paths.feed_db_path).ok().map(Arc::new))
+            .flatten();
+        let (hc, feed_gen) = feed_db.as_ref().map(|f| f.count_and_generation()).unwrap_or((0, 0));
+        self.feed_hash_count = hc;
+        self.loaded_pack = load_rules_dir(&self.paths.rules_dir, None, feed_gen).unwrap_or_default();
+        self.engine = Arc::new(ScanEngine::with_rules(self.loaded_pack.clone(), feed_db));
+    }
+
     fn spawn_doctor_refresh(&mut self) {
         let (tx, paths, engine, pack_files) = (self.tx.clone(), self.paths.clone(), Arc::clone(&self.engine), self.loaded_pack.files_loaded.len());
         thread::spawn(move || {
@@ -658,6 +693,26 @@ impl RubberApp {
                         Err(e) => self.set_toast(format!("Rule test error: {e}"), true),
                     }
                 }
+                WorkerMsg::FeedUpdateDone(res) => {
+                    self.busy_feeds = false;
+                    match res {
+                        Ok(rep) => {
+                            self.reload_engine_rules();
+                            self.spawn_doctor_refresh();
+                            self.hub.push_event(
+                                "feeds",
+                                "INFO",
+                                "Threat Feeds Updated".into(),
+                                format!("{} hashes, {} IPs, {} domains", rep.hashes_imported, rep.ip_rules_written, rep.domain_rules_written),
+                            );
+                            self.set_toast(
+                                format!("Threat feeds updated: {} SHA-256 hashes, {} C2 IPs, {} malware domains.", rep.hashes_imported, rep.ip_rules_written, rep.domain_rules_written),
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_toast(format!("Feed update failed: {e}"), true),
+                    }
+                }
                 WorkerMsg::DoctorDone(snap) => self.doctor = Some(snap),
                 WorkerMsg::RollbackDone(res) => match res {
                     Ok(files) => {
@@ -697,31 +752,40 @@ impl Drop for RubberApp {
 impl eframe::App for RubberApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_messages();
-        if self.shields.is_some() || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        if self.shields.is_some() || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules || self.busy_feeds {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         egui::SidePanel::left("rubber_sidebar")
             .resizable(false)
-            .exact_width(228.0)
+            .exact_width(244.0)
             .frame(Frame::new().fill(BG_SIDEBAR).inner_margin(Margin::symmetric(14, 18)).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)))
             .show(ctx, |ui| self.render_sidebar(ui));
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::symmetric(24, 20)))
+            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::symmetric(28, 22)))
             .show(ctx, |ui| {
+                self.render_top_bar(ui);
+                ui.add_space(14.0);
                 if let Some((msg, is_err, at)) = self.toast.clone() {
                     if at.elapsed() < Duration::from_secs(8) {
                         let (fill, fg) = if is_err { (RED_SOFT, RED) } else { (GREEN_SOFT, GREEN) };
-                        Frame::new().fill(fill).stroke(Stroke::new(1.0_f32, fg)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&msg).color(fg).strong());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Dismiss").clicked() { self.toast = None; }
+                        Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, fg))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 4.0, fg);
+                                    ui.label(RichText::new(&msg).size(12.5).color(fg).strong());
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Dismiss").clicked() { self.toast = None; }
+                                    });
                                 });
                             });
-                        });
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                     } else {
                         self.toast = None;
                     }
@@ -740,30 +804,80 @@ impl eframe::App for RubberApp {
 }
 
 impl RubberApp {
-    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        let page_title = match self.tab {
+            Tab::Overview => "Security Overview",
+            Tab::Scanner => "Threat Scanner",
+            Tab::Memory => "Memory & Process Inspector",
+            Tab::Network => "Network, DNS & WFP",
+            Tab::Ransomware => "Ransomware Guard",
+            Tab::Quarantine => "Quarantine Vault",
+            Tab::System => "Doctor, Rules & Feeds",
+        };
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-            draw_rubber_shield(ui.painter(), rect, self.shields.is_some(), 0.0);
-            ui.add_space(6.0);
+            ui.label(RichText::new(page_title).size(15.0).strong().color(TEXT_PRIMARY));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy_button(ui, self.busy_feeds, "Update Feeds", "Updating...", false, 108.0).clicked() {
+                    self.spawn_feed_update();
+                }
+                if self.busy_feeds || self.busy_scan || self.busy_mem || self.busy_ps || self.busy_net || self.busy_rules {
+                    ui.spinner();
+                }
+                let feed_lbl = if self.feed_hash_count > 0 {
+                    format!("{}k IOC Hashes", self.feed_hash_count / 1000)
+                } else {
+                    "Micro-ML + Rules".into()
+                };
+                badge(ui, &feed_lbl, SKY, SKY_SOFT);
+                let (st_lbl, st_fg, st_bg) = if self.shields.is_some() {
+                    ("PROTECTED", GREEN, GREEN_SOFT)
+                } else {
+                    ("STANDBY", YELLOW, YELLOW_SOFT)
+                };
+                badge(ui, st_lbl, st_fg, st_bg);
+            });
+        });
+        ui.add_space(6.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, BORDER_SUBTLE);
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let pulse = (self.started_at.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+            draw_rubber_shield(ui.painter(), rect, self.shields.is_some(), pulse * 0.5);
+            ui.add_space(8.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("RUBBERAV").size(18.5).strong().color(YELLOW).extra_letter_spacing(1.2));
-                ui.label(RichText::new("User-Mode AV  v1.4.0").size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new("RUBBERAV").size(18.0).strong().color(YELLOW).extra_letter_spacing(1.5));
+                ui.label(RichText::new("Endpoint Security  v1.4").size(11.0).color(TEXT_MUTED));
             });
         });
         ui.add_space(14.0);
 
         let armed = self.shields.is_some();
         let (pill_bg, pill_fg, pill_txt) = if armed { (GREEN_SOFT, GREEN, "SHIELD ARMED") } else { (YELLOW_SOFT, YELLOW, "SHIELD STANDBY") };
-        Frame::new().fill(pill_bg).stroke(Stroke::new(1.0_f32, pill_fg)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 4.5, pill_fg);
-                ui.label(RichText::new(pill_txt).size(11.5).strong().color(pill_fg));
+        Frame::new()
+            .fill(pill_bg)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pill_fg.r(), pill_fg.g(), pill_fg.b(), 140)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    if armed {
+                        let glow_a = (45.0 + pulse * 55.0) as u8;
+                        ui.painter().circle_filled(dot_r.center(), 6.5, Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), glow_a));
+                    }
+                    ui.painter().circle_filled(dot_r.center(), 4.0, pill_fg);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(pill_txt).size(11.5).strong().color(pill_fg).extra_letter_spacing(0.6));
+                });
             });
-        });
 
-        ui.add_space(16.0);
-        ui.label(RichText::new("PROTECTION SUITE").size(10.5).strong().color(TEXT_MUTED));
+        ui.add_space(18.0);
+        ui.label(RichText::new("PROTECTION").size(10.0).strong().color(TEXT_DIM).extra_letter_spacing(1.2));
         ui.add_space(6.0);
 
         for (tab, label) in [
@@ -773,110 +887,162 @@ impl RubberApp {
             (Tab::Network, "Network & WFP"),
             (Tab::Ransomware, "Ransomware Guard"),
             (Tab::Quarantine, "Quarantine Vault"),
-            (Tab::System, "Doctor, Rules & Sysmon"),
+            (Tab::System, "Doctor, Rules & Feeds"),
         ] {
             let selected = self.tab == tab;
-            let resp = Frame::new()
-                .fill(if selected { YELLOW_SOFT } else { Color32::TRANSPARENT })
-                .stroke(if selected { Stroke::new(1.0_f32, Color32::from_rgb(140, 112, 16)) } else { Stroke::NONE })
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(13.5).color(if selected { YELLOW } else { TEXT_PRIMARY }).strong());
-                        if tab == Tab::Quarantine && !self.quarantine_items.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                badge(ui, &self.quarantine_items.len().to_string(), RED, RED_SOFT);
-                            });
-                        }
-                    });
-                })
-                .response
-                .interact(Sense::click());
+            let row_w = ui.available_width();
+            let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 36.0), Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let bg = if selected {
+                YELLOW_SOFT
+            } else if hovered {
+                BG_HOVER
+            } else {
+                Color32::TRANSPARENT
+            };
+            let stroke = if selected {
+                Stroke::new(1.0_f32, YELLOW_BORDER)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter().rect(row_rect, CornerRadius::same(8), bg, stroke, StrokeKind::Inside);
+            if selected {
+                let bar = Rect::from_min_size(Pos2::new(row_rect.left() + 3.0, row_rect.top() + 7.0), Vec2::new(3.0, row_rect.height() - 14.0));
+                ui.painter().rect_filled(bar, CornerRadius::same(2), YELLOW);
+            }
+            let icon_color = if selected { YELLOW } else if hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+            let icon_rect = Rect::from_center_size(Pos2::new(row_rect.left() + 24.0, row_rect.center().y), Vec2::splat(16.0));
+            draw_nav_icon(ui.painter(), icon_rect, tab, icon_color);
+            let txt_color = if selected { YELLOW } else if hovered { TEXT_PRIMARY } else { Color32::from_rgb(206, 214, 228) };
+            ui.painter().text(
+                Pos2::new(row_rect.left() + 42.0, row_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                FontId::new(13.0, FontFamily::Proportional),
+                txt_color,
+            );
+            if tab == Tab::Quarantine && !self.quarantine_items.is_empty() {
+                let cnt = self.quarantine_items.len().to_string();
+                let b_rect = Rect::from_center_size(Pos2::new(row_rect.right() - 18.0, row_rect.center().y), Vec2::new(22.0, 17.0));
+                ui.painter().rect_filled(b_rect, CornerRadius::same(6), RED_SOFT);
+                ui.painter().text(b_rect.center(), egui::Align2::CENTER_CENTER, cnt, FontId::new(10.5, FontFamily::Proportional), RED);
+            }
             if resp.clicked() {
                 self.tab = tab;
                 if matches!(tab, Tab::Quarantine | Tab::Ransomware | Tab::System) {
                     self.refresh_local_stores();
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(3.0);
         }
 
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            ui.label(RichText::new("AGPL-3.0  |  Zero Kernel Driver").size(10.5).color(TEXT_MUTED));
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!("{} patterns  |  {} IP rules", self.engine.signatures.pattern_count(), self.loaded_pack.ip_rules.len()))
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("{} hashes  |  {} IP  |  {} dom", self.feed_hash_count, self.loaded_pack.ip_rules.len(), self.loaded_pack.domain_rules.len()))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Pure-Rust Micro-ML  |  AGPL-3.0").size(10.0).color(TEXT_DIM));
+                });
         });
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui) {
         let armed = self.shields.is_some();
         let pulse = (self.started_at.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
+        let hero_accent = if armed { GREEN } else { YELLOW };
 
-        card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (shield_rect, _) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::hover());
-                draw_rubber_shield(ui.painter(), shield_rect, armed, pulse);
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(if armed { "Real-Time Protection is Active" } else { "Protection is in Standby" })
-                            .size(21.0).strong().color(if armed { GREEN } else { YELLOW }),
-                    );
-                    ui.add_space(4.0);
-                    let sub = self.shields.as_ref().map_or_else(
-                        || "Click 'Arm Protection' to activate real-time file monitoring, process lineage scoring, and ransomware rollback.".to_string(),
-                        |s| format!("File Shield + Process/Registry Monitor + Ransomware Guard online  |  {}", s.etw_note),
-                    );
-                    ui.label(RichText::new(sub).size(12.5).color(TEXT_MUTED));
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let (txt, bg, fg) = if armed { ("Disarm Protection", BG_CARD_ALT, TEXT_PRIMARY) } else { ("Arm Protection", YELLOW, BG_CANVAS) };
-                        if primary_button(ui, txt, bg, fg).clicked() {
-                            if armed { self.disarm_protection(); } else { self.arm_protection(); }
-                        }
-                        ui.add_space(8.0);
-                        ui.add_enabled_ui(!armed, |ui| {
-                            ui.checkbox(&mut self.opt_auto_quarantine, "Auto-Quarantine");
-                            ui.checkbox(&mut self.opt_ransom_freeze, "Freeze Ransomware");
-                            ui.checkbox(&mut self.opt_ransom_rollback, "Auto-Rollback");
-                            ui.checkbox(&mut self.opt_wfp_enforce, "WFP Ring-0 IP Block");
+        Frame::new()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(hero_accent.r(), hero_accent.g(), hero_accent.b(), 110)))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (shield_rect, _) = ui.allocate_exact_size(Vec2::splat(78.0), Sense::hover());
+                    draw_rubber_shield(ui.painter(), shield_rect, armed, pulse);
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if armed { "Real-Time Protection Active" } else { "Protection in Standby" })
+                                    .size(21.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            if armed {
+                                badge(ui, "LIVE", GREEN, GREEN_SOFT);
+                            } else {
+                                badge(ui, "READY", YELLOW, YELLOW_SOFT);
+                            }
+                        });
+                        ui.add_space(3.0);
+                        let sub = self.shields.as_ref().map_or_else(
+                            || "Arm Protection to activate real-time file monitoring, 12-provider TDH ETW, Micro-ML, and ransomware rollback.".to_string(),
+                            |s| format!("File Shield + Behavioral/ML Monitor + Ransomware Guard online  |  {}", s.etw_note),
+                        );
+                        ui.label(RichText::new(sub).size(12.5).color(TEXT_MUTED));
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let (txt, bg, fg) = if armed {
+                                ("Disarm Protection", BG_CARD_ALT, TEXT_PRIMARY)
+                            } else {
+                                ("Arm Protection", YELLOW, BG_CANVAS)
+                            };
+                            if primary_button(ui, txt, bg, fg).clicked() {
+                                if armed { self.disarm_protection(); } else { self.arm_protection(); }
+                            }
+                            ui.add_space(12.0);
+                            ui.add_enabled_ui(!armed, |ui| {
+                                toggle_pill(ui, &mut self.opt_auto_quarantine, "Auto-Quarantine");
+                                toggle_pill(ui, &mut self.opt_ransom_freeze, "Freeze Ransomware");
+                                toggle_pill(ui, &mut self.opt_ransom_rollback, "Auto-Rollback");
+                                toggle_pill(ui, &mut self.opt_wfp_enforce, "WFP Ring-0");
+                            });
                         });
                     });
                 });
             });
-        });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
         let metrics = [
-            ("FILES SCANNED", self.hub.files_scanned.load(Ordering::Relaxed).to_string(), TEXT_PRIMARY),
-            ("THREATS CAUGHT", self.hub.threats_detected.load(Ordering::Relaxed).to_string(), RED),
-            ("QUARANTINED", self.quarantine_items.len().to_string(), YELLOW),
-            ("BEHAVIOR ALERTS", self.hub.behavior_alerts.load(Ordering::Relaxed).to_string(), YELLOW),
-            ("ROLLBACKS", self.hub.files_restored.load(Ordering::Relaxed).to_string(), GREEN),
-            ("BACKED-UP DOCS", self.backup_items.len().to_string(), SKY),
+            ("FILES SCANNED", self.hub.files_scanned.load(Ordering::Relaxed).to_string(), TEXT_PRIMARY, SKY),
+            ("THREATS CAUGHT", self.hub.threats_detected.load(Ordering::Relaxed).to_string(), RED, RED),
+            ("QUARANTINED", self.quarantine_items.len().to_string(), YELLOW, YELLOW),
+            ("BEHAVIOR ALERTS", self.hub.behavior_alerts.load(Ordering::Relaxed).to_string(), YELLOW, YELLOW),
+            ("ROLLBACKS", self.hub.files_restored.load(Ordering::Relaxed).to_string(), GREEN, GREEN),
+            ("BACKED-UP DOCS", self.backup_items.len().to_string(), SKY, SKY),
         ];
         ui.columns(6, |cols| {
-            for (i, (lbl, val, color)) in metrics.iter().enumerate() {
-                card_frame(&mut cols[i], |ui| {
-                    ui.label(RichText::new(*lbl).size(10.0).strong().color(TEXT_MUTED));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(val).size(24.0).strong().color(*color));
-                });
+            for (i, (lbl, val, color, accent)) in metrics.iter().enumerate() {
+                metric_card(&mut cols[i], lbl, val, *color, *accent);
             }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
         card_frame(ui, |ui| {
-            ui.label(RichText::new("Quick Actions").size(14.5).strong().color(TEXT_PRIMARY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Quick Actions").size(14.0).strong().color(TEXT_PRIMARY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("One-click scans & diagnostics").size(11.5).color(TEXT_DIM));
+                });
+            });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if secondary_button(ui, "Quick Scan Downloads").clicked()
+                if primary_button(ui, "Quick Scan Downloads", YELLOW, BG_CANVAS).clicked()
                     && let Some(dl) = default_watch_paths().into_iter().next()
                 {
                     self.scan_target = dl.display().to_string();
@@ -884,34 +1050,49 @@ impl RubberApp {
                 }
                 if secondary_button(ui, "Scan Process Memory").clicked() { self.tab = Tab::Memory; self.spawn_memscan(); }
                 if secondary_button(ui, "Audit Network & DNS").clicked() { self.tab = Tab::Network; self.spawn_net_audit(); }
+                if secondary_button(ui, "Update Threat Feeds").clicked() { self.spawn_feed_update(); }
                 if secondary_button(ui, "Stage-Test Rules").clicked() { self.tab = Tab::System; self.spawn_rules_test(); }
-                if secondary_button(ui, "Refresh Health Doctor").clicked() { self.tab = Tab::System; self.spawn_doctor_refresh(); }
+                if secondary_button(ui, "Refresh Doctor").clicked() { self.tab = Tab::System; self.spawn_doctor_refresh(); }
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
         let layers = [
-            ("Real-Time File Shield", "NTFS MotW, hidden ADS, PE imphash/overlay, LNK/OOXML/PDF/HTML", if armed { ("ACTIVE", GREEN, GREEN_SOFT) } else { ("STANDBY", YELLOW, YELLOW_SOFT) }, Tab::Scanner),
-            ("Memory & Process Guard", "QueryWorkingSetEx patched-DLL, hollowing/ghosting, unbacked RWX", if armed { ("ACTIVE", GREEN, GREEN_SOFT) } else { ("ON-DEMAND", SKY, SKY_SOFT) }, Tab::Memory),
-            ("Network & WFP Ring-0", "GetExtendedTcpTable, DNS/DGA cache, FWPM_SESSION_FLAG_DYNAMIC", if self.wfp.is_some() { ("RING-0 ON", GREEN, GREEN_SOFT) } else { ("AUDIT READY", SKY, SKY_SOFT) }, Tab::Network),
-            ("Ransomware Recovery", "Canary decoys, ~95 extensions, Restart Manager + Kernel-File ETW", if armed { ("PROTECTING", GREEN, GREEN_SOFT) } else { ("SNAPSHOTS OK", YELLOW, YELLOW_SOFT) }, Tab::Ransomware),
+            ("Real-Time File & Micro-ML Shield", "NTFS MotW, ADS, PE Neural ML, LOLBin Autoencoder, LNK/PDF/ZIP cloaking", if armed { ("ACTIVE", GREEN, GREEN_SOFT) } else { ("STANDBY", YELLOW, YELLOW_SOFT) }, Tab::Scanner),
+            ("Memory, Process & TDH ETW", "QueryWorkingSetEx patched-DLL, hollowing, 12-provider typed ETW", if armed { ("ACTIVE", GREEN, GREEN_SOFT) } else { ("ON-DEMAND", SKY, SKY_SOFT) }, Tab::Memory),
+            ("Network, Feeds & WFP Ring-0", "Feodo/URLhaus C2 intel, DNS/DGA cache, dynamic Ring-0 containment", if self.wfp.is_some() { ("RING-0 ON", GREEN, GREEN_SOFT) } else { ("AUDIT READY", SKY, SKY_SOFT) }, Tab::Network),
+            ("Ransomware Recovery Vault", "Canary decoys, ~95 extensions, Restart Manager freeze & auto-rollback", if armed { ("PROTECTING", GREEN, GREEN_SOFT) } else { ("SNAPSHOTS OK", YELLOW, YELLOW_SOFT) }, Tab::Ransomware),
         ];
         ui.columns(2, |cols| {
             for (i, (title, desc, (st_txt, st_fg, st_bg), dest)) in layers.iter().enumerate() {
                 let col = &mut cols[i % 2];
+                let card_id = col.id().with(("layer_card", i));
+                let was_hovered = col.ctx().data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
                 let resp = Frame::new()
-                    .fill(BG_CARD).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(14, 12))
+                    .fill(if was_hovered { BG_HOVER } else { BG_CARD })
+                    .stroke(Stroke::new(1.0_f32, if was_hovered { BORDER_BRIGHT } else { BORDER_SUBTLE }))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 11))
                     .show(col, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            draw_nav_icon(ui.painter(), ir, *dest, if was_hovered { YELLOW } else { TEXT_MUTED });
+                            ui.add_space(4.0);
                             ui.label(RichText::new(*title).size(13.5).strong().color(TEXT_PRIMARY));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| badge(ui, st_txt, *st_fg, *st_bg));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                badge(ui, st_txt, *st_fg, *st_bg);
+                            });
                         });
-                        ui.add_space(3.0);
+                        ui.add_space(5.0);
                         ui.label(RichText::new(*desc).size(11.5).color(TEXT_MUTED));
                     })
                     .response
                     .interact(Sense::click());
+                col.ctx().data_mut(|d| d.insert_temp(card_id, resp.hovered()));
+                if resp.hovered() {
+                    col.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
                 if resp.clicked() { self.tab = *dest; }
                 col.add_space(8.0);
             }
@@ -921,14 +1102,14 @@ impl RubberApp {
         card_frame(ui, |ui| {
             let events = self.hub.recent_events();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Live Security Activity").size(14.5).strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new("Live Security Activity").size(14.0).strong().color(TEXT_PRIMARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} event(s)", events.len())).size(11.5).color(TEXT_MUTED));
+                    badge(ui, &format!("{} event(s)", events.len()), TEXT_MUTED, BG_SIDEBAR);
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if events.is_empty() {
-                ui.label(RichText::new("No security events recorded yet. Run a scan or arm Real-Time Protection.").color(TEXT_MUTED));
+                empty_state(ui, "No security events yet", "Run an on-demand scan or arm Real-Time Protection to monitor live activity.");
             } else {
                 for ev in events.iter().take(25) {
                     let (fg, bg) = severity_colors(&ev.severity);
@@ -948,7 +1129,7 @@ impl RubberApp {
     }
 
     fn render_scanner(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "On-Demand Threat Scanner", "Multi-threaded SHA-256, SIMD patterns, PE imphash/overlay, LNK/OOXML/PDF/HTML, MotW & hidden NTFS ADS scanner.");
+        section_header(ui, "On-Demand Threat Scanner", "Multi-threaded SHA-256, SIMD patterns, Pure-Rust PE & LOLBin Micro-ML, LNK/OOXML/PDF/HTML, MotW & hidden NTFS ADS scanner.");
 
         card_frame(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1036,7 +1217,7 @@ impl RubberApp {
                 ui.add_space(8.0);
                 let shown: Vec<&Verdict> = res.verdicts.iter().filter(|v| self.scan_show_clean || v.severity != Severity::Clean).take(150).collect();
                 if shown.is_empty() {
-                    ui.label(RichText::new("No threats or suspicious files found in this scan.").color(GREEN).strong());
+                    empty_state(ui, "Scan Complete — All Clear", "No malicious or suspicious files were detected in this scan.");
                 } else {
                     for v in shown {
                         let (fg, bg) = severity_colors(v.severity.as_str());
@@ -1131,7 +1312,7 @@ impl RubberApp {
                     }
                 }
             } else {
-                ui.label(RichText::new("Click 'Scan Process Memory' to run a live memory audit.").color(TEXT_MUTED));
+                empty_state(ui, "Ready for Memory Inspection", "Click 'Scan Process Memory' to check running processes for hollowing, unbacked RWX PEs, and patched AMSI/ntdll DLLs.");
             }
         });
 
@@ -1162,7 +1343,7 @@ impl RubberApp {
                     }
                 }
             } else {
-                ui.label(RichText::new("Click 'Audit Processes & HKCU Run Keys' to inspect running processes.").color(TEXT_MUTED));
+                empty_state(ui, "No Process Audit Run Yet", "Click 'Audit Processes & HKCU Run Keys' to evaluate live command lines, LOLBin lineages, and autorun entries.");
             }
         });
     }
@@ -1278,7 +1459,7 @@ impl RubberApp {
                     ui.label(RichText::new("Zero suspicious TCP connections or DGA domains found. Toggle 'Show Clean TCP Rows' to inspect all sockets.").color(GREEN));
                 }
             } else {
-                ui.label(RichText::new("Click 'Audit TCP & DNS Cache' to inspect live host network activity.").color(TEXT_MUTED));
+                empty_state(ui, "Network & DNS Standby", "Click 'Audit TCP & DNS Cache' to inspect live sockets, C2/URLhaus feed matches, and DGA domains.");
             }
 
             if let Some(exe) = isolate_req {
@@ -1321,7 +1502,7 @@ impl RubberApp {
             ui.label(RichText::new(format!("Backed-Up User Documents ({})", self.backup_items.len())).size(14.5).strong().color(TEXT_PRIMARY));
             ui.add_space(8.0);
             if self.backup_items.is_empty() {
-                ui.label(RichText::new("No document snapshots stored yet. Arm Real-Time Protection on Overview to create compressed baselines.").color(TEXT_MUTED));
+                empty_state(ui, "No Document Snapshots Yet", "Arm Real-Time Protection on Overview to create compressed recovery baselines across ~95 user file types.");
             } else {
                 for b in self.backup_items.iter().take(100) {
                     ui.horizontal(|ui| {
@@ -1356,7 +1537,7 @@ impl RubberApp {
             ui.add_space(10.0);
 
             if self.quarantine_items.is_empty() {
-                ui.label(RichText::new("Quarantine vault is empty.").color(GREEN));
+                empty_state(ui, "Quarantine Vault is Empty", "Isolated threats encrypted with ChaCha20-Poly1305 AEAD appear here with restore and delete controls.");
             } else {
                 let (mut restore_id, mut delete_id) = (None, None);
                 for rec in &self.quarantine_items {
@@ -1412,21 +1593,26 @@ impl RubberApp {
             });
             ui.add_space(8.0);
             if let Some(ref doc) = self.doctor {
-                for (k, v, col) in [
-                    ("Data Directory", doc.acl_note.as_str(), TEXT_PRIMARY),
-                    ("Binary Integrity", doc.integrity.as_str(), SKY),
-                    ("Windows Service", doc.service_status.as_str(), TEXT_PRIMARY),
-                    ("LSASS PPL (RunAsPPL)", if doc.lsass_ppl { "ENABLED (RunAsPPL=1)" } else { "Disabled (enable RunAsPPL=1 recommended)" }, if doc.lsass_ppl { GREEN } else { YELLOW }),
-                    ("Sysmon Co-Pilot", doc.sysmon.as_str(), if doc.sysmon == SysmonStatus::Running { GREEN } else { YELLOW }),
-                    ("Active Rules", doc.rules_summary.as_str(), TEXT_PRIMARY),
-                    ("Verdict Cache", doc.cache_summary.as_str(), TEXT_MUTED),
-                    ("Scheduled Tasks", doc.tasks_summary.as_str(), TEXT_MUTED),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{k:<22}")).strong().color(TEXT_MUTED));
-                        ui.label(RichText::new(v).color(col));
+                egui::Grid::new("doctor_posture_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 8.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v, col) in [
+                            ("Data Directory", doc.acl_note.as_str(), TEXT_PRIMARY),
+                            ("Binary Integrity", doc.integrity.as_str(), SKY),
+                            ("Windows Service", doc.service_status.as_str(), TEXT_PRIMARY),
+                            ("LSASS PPL (RunAsPPL)", if doc.lsass_ppl { "ENABLED (RunAsPPL=1)" } else { "Disabled (enable RunAsPPL=1 recommended)" }, if doc.lsass_ppl { GREEN } else { YELLOW }),
+                            ("Sysmon Co-Pilot", doc.sysmon.as_str(), if doc.sysmon == SysmonStatus::Running { GREEN } else { YELLOW }),
+                            ("Active Rules", doc.rules_summary.as_str(), TEXT_PRIMARY),
+                            ("Verdict Cache", doc.cache_summary.as_str(), TEXT_MUTED),
+                            ("Scheduled Tasks", doc.tasks_summary.as_str(), TEXT_MUTED),
+                        ] {
+                            ui.label(RichText::new(k).size(12.5).strong().color(TEXT_MUTED));
+                            ui.label(RichText::new(v).size(12.5).color(col));
+                            ui.end_row();
+                        }
                     });
-                }
             } else {
                 ui.spinner();
             }
@@ -1453,13 +1639,25 @@ impl RubberApp {
         ui.add_space(12.0);
         card_frame(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("External Rules Pre-Activation Smoke Test").size(14.5).strong());
+                ui.label(RichText::new("Live Threat-Intel Feeds & Rule Staging").size(14.5).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if busy_button(ui, self.busy_rules, "Run `rules test`", "Testing...", true, 120.0).clicked() {
+                    if busy_button(ui, self.busy_rules, "Run `rules test`", "Testing...", false, 120.0).clicked() {
                         self.spawn_rules_test();
+                    }
+                    if busy_button(ui, self.busy_feeds, "Update Open Threat Feeds", "Updating...", true, 175.0).clicked() {
+                        self.spawn_feed_update();
                     }
                 });
             });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Loaded: {} SHA-256 feed hashes  |  {} C2 IPs  |  {} malware domains  |  Pure-Rust LOLBin & PE Micro-ML active",
+                    self.feed_hash_count, self.loaded_pack.ip_rules.len(), self.loaded_pack.domain_rules.len()
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
             if let Some(ref rep) = self.last_rules_test {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1524,48 +1722,192 @@ impl RubberApp {
 }
 
 fn configure_rubber_theme(ctx: &egui::Context) {
+    // Load native Windows Segoe UI + Consolas fonts when available for crisp Fluent typography.
+    #[cfg(windows)]
+    {
+        let mut fonts = FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts.font_data.insert("segoe_ui".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe_ui".into());
+        }
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+            fonts.font_data.insert("consolas".into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "consolas".into());
+        }
+        ctx.set_fonts(fonts);
+    }
+
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = BG_CANVAS;
     visuals.panel_fill = BG_CANVAS;
-    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 17);
+    visuals.extreme_bg_color = Color32::from_rgb(13, 17, 25);
     visuals.faint_bg_color = BG_CARD_ALT;
+    visuals.window_corner_radius = CornerRadius::same(12);
     for w in [&mut visuals.widgets.noninteractive, &mut visuals.widgets.inactive] {
         w.bg_fill = BG_CARD_ALT;
+        w.weak_bg_fill = BG_CARD_ALT;
         w.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
         w.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        w.corner_radius = CornerRadius::same(8);
     }
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 46, 64);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, YELLOW);
+    visuals.widgets.hovered.bg_fill = BG_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BRIGHT);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.bg_fill = YELLOW_SOFT;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, YELLOW);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.selection.bg_fill = YELLOW_SOFT;
     visuals.selection.stroke = Stroke::new(1.0_f32, YELLOW);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.button_padding = Vec2::new(13.0, 7.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
     ctx.set_style(style);
 }
 
 fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(BG_CARD).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(16, 14))
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
 }
 
+fn metric_card(ui: &mut egui::Ui, label: &str, value: &str, val_color: Color32, accent: Color32) {
+    let resp = Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 13))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_space(4.0);
+            ui.label(RichText::new(label).size(10.0).strong().color(TEXT_MUTED).extra_letter_spacing(0.7));
+            ui.add_space(4.0);
+            ui.label(RichText::new(value).size(24.0).strong().color(val_color));
+        })
+        .response;
+    let bar = Rect::from_min_size(
+        Pos2::new(resp.rect.left() + 14.0, resp.rect.top() + 1.0),
+        Vec2::new((resp.rect.width() - 28.0).max(16.0), 2.5),
+    );
+    ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190));
+}
+
+fn toggle_pill(ui: &mut egui::Ui, on: &mut bool, label: &str) {
+    ui.horizontal(|ui| {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 19.0), Sense::click());
+        if resp.hovered() && ui.is_enabled() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *on = !*on;
+        }
+        let bg = if *on { YELLOW } else { BG_CARD_ALT };
+        let stroke = if *on { Stroke::NONE } else { Stroke::new(1.0_f32, BORDER_BRIGHT) };
+        ui.painter().rect(rect, CornerRadius::same(10), bg, stroke, StrokeKind::Inside);
+        let knob_x = if *on { rect.right() - 9.5 } else { rect.left() + 9.5 };
+        let knob_col = if *on { BG_CANVAS } else { TEXT_MUTED };
+        ui.painter().circle_filled(Pos2::new(knob_x, rect.center().y), 6.5, knob_col);
+        ui.label(RichText::new(label).size(12.0).color(if *on { TEXT_PRIMARY } else { TEXT_MUTED }));
+        ui.add_space(4.0);
+    });
+}
+
+fn empty_state(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(15, 19, 28))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(18, 20))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+                ui.add_space(3.0);
+                ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
+            });
+        });
+}
+
+fn draw_nav_icon(painter: &egui::Painter, r: Rect, tab: Tab, color: Color32) {
+    let c = r.center();
+    let s = r.width().min(r.height()) * 0.45;
+    let st = Stroke::new(1.6_f32, color);
+    match tab {
+        Tab::Overview => {
+            let pts = vec![
+                Pos2::new(c.x, c.y - s),
+                Pos2::new(c.x + s * 0.85, c.y - s * 0.45),
+                Pos2::new(c.x + s * 0.65, c.y + s * 0.35),
+                Pos2::new(c.x, c.y + s),
+                Pos2::new(c.x - s * 0.65, c.y + s * 0.35),
+                Pos2::new(c.x - s * 0.85, c.y - s * 0.45),
+            ];
+            painter.add(egui::Shape::closed_line(pts, st));
+        }
+        Tab::Scanner => {
+            let ctr = Pos2::new(c.x - s * 0.15, c.y - s * 0.15);
+            painter.circle_stroke(ctr, s * 0.62, st);
+            painter.line_segment([Pos2::new(ctr.x + s * 0.42, ctr.y + s * 0.42), Pos2::new(c.x + s * 0.9, c.y + s * 0.9)], st);
+        }
+        Tab::Memory => {
+            let chip = Rect::from_center_size(c, Vec2::splat(s * 1.15));
+            painter.rect_stroke(chip, CornerRadius::same(2), st, StrokeKind::Middle);
+            for d in [-0.35, 0.35] {
+                painter.line_segment([Pos2::new(c.x + s * d, chip.top() - 2.5), Pos2::new(c.x + s * d, chip.top())], st);
+                painter.line_segment([Pos2::new(c.x + s * d, chip.bottom()), Pos2::new(c.x + s * d, chip.bottom() + 2.5)], st);
+                painter.line_segment([Pos2::new(chip.left() - 2.5, c.y + s * d), Pos2::new(chip.left(), c.y + s * d)], st);
+                painter.line_segment([Pos2::new(chip.right(), c.y + s * d), Pos2::new(chip.right() + 2.5, c.y + s * d)], st);
+            }
+        }
+        Tab::Network => {
+            painter.circle_stroke(c, s * 0.85, st);
+            painter.line_segment([Pos2::new(c.x - s * 0.85, c.y), Pos2::new(c.x + s * 0.85, c.y)], st);
+            painter.line_segment([Pos2::new(c.x, c.y - s * 0.85), Pos2::new(c.x, c.y + s * 0.85)], st);
+        }
+        Tab::Ransomware => {
+            let body = Rect::from_min_max(Pos2::new(c.x - s * 0.72, c.y - s * 0.05), Pos2::new(c.x + s * 0.72, c.y + s * 0.88));
+            painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Middle);
+            painter.line_segment([Pos2::new(c.x - s * 0.42, body.top()), Pos2::new(c.x - s * 0.42, c.y - s * 0.62)], st);
+            painter.line_segment([Pos2::new(c.x + s * 0.42, body.top()), Pos2::new(c.x + s * 0.42, c.y - s * 0.62)], st);
+            painter.line_segment([Pos2::new(c.x - s * 0.42, c.y - s * 0.62), Pos2::new(c.x + s * 0.42, c.y - s * 0.62)], st);
+        }
+        Tab::Quarantine => {
+            let box_r = Rect::from_center_size(c, Vec2::new(s * 1.55, s * 1.25));
+            painter.rect_stroke(box_r, CornerRadius::same(2), st, StrokeKind::Middle);
+            painter.line_segment([Pos2::new(box_r.left(), c.y - s * 0.15), Pos2::new(box_r.right(), c.y - s * 0.15)], st);
+            painter.line_segment([Pos2::new(c.x - s * 0.25, c.y + s * 0.22), Pos2::new(c.x + s * 0.25, c.y + s * 0.22)], st);
+        }
+        Tab::System => {
+            painter.circle_stroke(c, s * 0.42, st);
+            for k in 0..6 {
+                let a = (k as f32) * std::f32::consts::TAU / 6.0;
+                let p0 = Pos2::new(c.x + a.cos() * s * 0.55, c.y + a.sin() * s * 0.55);
+                let p1 = Pos2::new(c.x + a.cos() * s * 0.92, c.y + a.sin() * s * 0.92);
+                painter.line_segment([p0, p1], st);
+            }
+        }
+    }
+}
+
 fn item_card(ui: &mut egui::Ui, bordered: bool, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let mut f = Frame::new().fill(BG_CARD_ALT).corner_radius(CornerRadius::same(7)).inner_margin(Margin::symmetric(10, 7));
+    let mut f = Frame::new().fill(BG_CARD_ALT).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 8));
     if bordered {
         f = f.stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
     }
     f.show(ui, add_contents);
-    ui.add_space(4.0);
+    ui.add_space(5.0);
 }
 
 fn render_findings_list(ui: &mut egui::Ui, findings: &[Finding]) {
@@ -1586,34 +1928,71 @@ fn mono_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(20.0).strong().color(TEXT_PRIMARY));
-    ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
-    ui.add_space(12.0);
+    ui.label(RichText::new(title).size(21.0).strong().color(TEXT_PRIMARY));
+    ui.add_space(2.0);
+    ui.label(RichText::new(subtitle).size(12.5).color(TEXT_MUTED));
+    ui.add_space(14.0);
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::new().fill(bg).corner_radius(CornerRadius::same(5)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(10.5).strong().color(fg));
-    });
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 70)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).strong().color(fg));
+        });
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).strong().color(fg)).fill(bg).corner_radius(CornerRadius::same(7)).min_size(Vec2::new(120.0, 32.0)))
+    let resp = ui.add(
+        egui::Button::new(RichText::new(text).size(13.0).strong().color(fg))
+            .fill(bg)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(124.0, 34.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(TEXT_PRIMARY)).fill(BG_CARD_ALT).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)).corner_radius(CornerRadius::same(7)).min_size(Vec2::new(0.0, 30.0)))
+    let resp = ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).color(TEXT_PRIMARY))
+            .fill(BG_CARD_ALT)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn busy_button(ui: &mut egui::Ui, busy: bool, label: &str, busy_label: &str, primary: bool, min_w: f32) -> egui::Response {
     let txt = if busy { busy_label } else { label };
-    let mut btn = egui::Button::new(if primary { RichText::new(txt).strong().color(BG_CANVAS) } else { RichText::new(txt) })
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(min_w, 30.0));
+    let mut btn = egui::Button::new(
+        if primary {
+            RichText::new(txt).size(13.0).strong().color(BG_CANVAS)
+        } else {
+            RichText::new(txt).size(12.5).color(TEXT_PRIMARY)
+        },
+    )
+    .corner_radius(CornerRadius::same(8))
+    .min_size(Vec2::new(min_w, 32.0));
     if primary {
         btn = btn.fill(YELLOW);
+    } else {
+        btn = btn.fill(BG_CARD_ALT).stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
     }
-    ui.add_enabled(!busy, btn)
+    let resp = ui.add_enabled(!busy, btn);
+    if resp.hovered() && !busy {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn severity_colors(sev: &str) -> (Color32, Color32) {
@@ -1628,11 +2007,15 @@ fn severity_colors(sev: &str) -> (Color32, Color32) {
 /// Draws RubberAV's geometric split-shield emblem cleanly at any DPI using `egui::Painter`.
 fn draw_rubber_shield(painter: &egui::Painter, rect: Rect, armed: bool, pulse: f32) {
     let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.44;
+    let r = rect.width().min(rect.height()) * 0.43;
     let accent = if armed { GREEN } else { YELLOW };
     if armed {
-        let a = (22.0 + pulse * 30.0) as u8;
-        painter.circle_filled(c, r * (1.12 + pulse * 0.08), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a));
+        let outer_a = (16.0 + pulse * 24.0) as u8;
+        let ring_a = (38.0 + pulse * 48.0) as u8;
+        painter.circle_filled(c, r * (1.16 + pulse * 0.08), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), outer_a));
+        painter.circle_stroke(c, r * (1.06 + pulse * 0.05), Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), ring_a)));
+    } else {
+        painter.circle_filled(c, r * 1.12, Color32::from_rgba_unmultiplied(YELLOW.r(), YELLOW.g(), YELLOW.b(), 14));
     }
     let pts = vec![
         Pos2::new(c.x, c.y - r),
@@ -1642,7 +2025,7 @@ fn draw_rubber_shield(painter: &egui::Painter, rect: Rect, armed: bool, pulse: f
         Pos2::new(c.x - r * 0.68, c.y + r * 0.34),
         Pos2::new(c.x - r * 0.82, c.y - r * 0.56),
     ];
-    painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgb(20, 24, 34), Stroke::new(2.4_f32, YELLOW)));
+    painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgb(16, 20, 30), Stroke::new(2.2_f32, YELLOW)));
     let left_half = vec![
         Pos2::new(c.x, c.y - r * 0.78),
         Pos2::new(c.x, c.y + r * 0.78),
