@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use crate::behavior::{snapshot_processes, ProcessInfo};
-use crate::rules::ExternalIpRule;
+use crate::pe::shannon_entropy;
+use crate::rules::{ExternalDomainRule, ExternalIpRule};
 use crate::verdict::{json_escape, Category, Finding, Severity};
 
 /// RFC 5737 TEST-NET-2 synthetic C2 test IP (non-routable documentation address for safe tests).
@@ -286,4 +287,220 @@ pub fn snapshot_tcp_connections() -> Result<Vec<TcpConnection>, String> {
 #[cfg(not(windows))]
 pub fn snapshot_tcp_connections() -> Result<Vec<TcpConnection>, String> {
     Ok(Vec::new())
+}
+
+#[derive(Debug, Clone)]
+pub struct DnsCacheEntry {
+    pub domain: String,
+    pub record_type: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainAlert {
+    pub domain: String,
+    pub score: u32,
+    pub severity: Severity,
+    pub findings: Vec<Finding>,
+}
+
+impl DomainAlert {
+    pub fn to_json(&self) -> String {
+        let mut out = format!(
+            "{{\"domain\":\"{}\",\"score\":{},\"severity\":\"{}\",\"findings\":[",
+            json_escape(&self.domain),
+            self.score,
+            self.severity.as_str(),
+        );
+        for (i, f) in self.findings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"rule_id\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
+                json_escape(&f.rule_id),
+                f.score,
+                f.mitre
+                    .as_deref()
+                    .map(|m| format!("\"{}\"", json_escape(m)))
+                    .unwrap_or_else(|| "null".to_string()),
+                json_escape(&f.detail),
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Evaluates a domain against external blocklist rules and a lightweight DGA heuristic
+/// (Shannon entropy + consonant run + digit density on the registrable label).
+pub fn evaluate_domain(
+    domain: &str,
+    external_domains: &[ExternalDomainRule],
+) -> Option<DomainAlert> {
+    let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || !clean.contains('.') || clean.ends_with(".local") || clean.ends_with(".arpa")
+    {
+        return None;
+    }
+
+    let mut findings = Vec::new();
+    for rule in external_domains {
+        if clean == rule.domain || clean.ends_with(&format!(".{}", rule.domain)) {
+            findings.push(
+                Finding::new(
+                    rule.rule_id.as_str(),
+                    Category::Behavior,
+                    rule.score,
+                    rule.detail.as_str(),
+                )
+                .with_mitre("T1071.004"),
+            );
+        }
+    }
+
+    // DGA heuristic on the second-level label (skips CDNs/cloud multi-label hashes with hyphens).
+    let labels: Vec<&str> = clean.split('.').collect();
+    if labels.len() >= 2 {
+        let sld = labels[labels.len() - 2];
+        let looks_cdn = sld.contains('-') || clean.ends_with(".amazonaws.com") || clean.ends_with(".cloudfront.net") || clean.ends_with(".akamaiedge.net") || clean.ends_with(".googleusercontent.com");
+        if !looks_cdn && sld.len() >= 14 && sld.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let ent = shannon_entropy(sld.as_bytes());
+            let max_consonants = longest_consonant_run(sld);
+            let digits = sld.bytes().filter(|b| b.is_ascii_digit()).count();
+            let vowels = sld
+                .bytes()
+                .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+                .count();
+            let low_vowel_ratio = (vowels as f64) / (sld.len() as f64) < 0.16;
+
+            if ent >= 3.65 && (max_consonants >= 6 || (digits >= 4 && low_vowel_ratio)) {
+                findings.push(
+                    Finding::new(
+                        "NET.DGA_DOMAIN",
+                        Category::Behavior,
+                        55,
+                        format!(
+                            "Domain label '{sld}' exhibits algorithmic DGA traits (len={}, entropy={ent:.2}, consonant_run={max_consonants})",
+                            sld.len()
+                        ),
+                    )
+                    .with_mitre("T1568.002"),
+                );
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        return None;
+    }
+    let score: u32 = findings
+        .iter()
+        .fold(0u32, |acc, f| acc.saturating_add(f.score))
+        .min(100);
+    Some(DomainAlert {
+        domain: clean,
+        score,
+        severity: Severity::from_score(score),
+        findings,
+    })
+}
+
+fn longest_consonant_run(s: &str) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u') {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
+}
+
+/// Reads the local Windows DNS Resolver Cache without Administrator privileges or kernel drivers
+/// using `dnsapi.dll::DnsGetCacheDataTable`.
+#[cfg(windows)]
+pub fn snapshot_dns_cache() -> Vec<DnsCacheEntry> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct DnsCacheEntryRaw {
+        next: *mut DnsCacheEntryRaw,
+        name: *const u16,
+        record_type: u16,
+        data_length: u16,
+        flags: u32,
+    }
+
+    type DnsGetCacheFn = unsafe extern "system" fn(*mut *mut DnsCacheEntryRaw) -> i32;
+    type DnsFreeFn = unsafe extern "system" fn(*mut c_void, i32);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    let hmod = unsafe { LoadLibraryA(b"dnsapi.dll\0".as_ptr()) };
+    if hmod.is_null() {
+        return Vec::new();
+    }
+    let p_get = unsafe { GetProcAddress(hmod, b"DnsGetCacheDataTable\0".as_ptr()) };
+    let p_free = unsafe { GetProcAddress(hmod, b"DnsFree\0".as_ptr()) };
+    if p_get.is_null() || p_free.is_null() {
+        unsafe { FreeLibrary(hmod) };
+        return Vec::new();
+    }
+    let dns_get_cache: DnsGetCacheFn = unsafe { std::mem::transmute(p_get) };
+    let dns_free: DnsFreeFn = unsafe { std::mem::transmute(p_free) };
+
+    let mut head: *mut DnsCacheEntryRaw = null_mut();
+    let ok = unsafe { dns_get_cache(&mut head) };
+    if ok == 0 || head.is_null() {
+        unsafe { FreeLibrary(hmod) };
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut cur = head;
+    let mut guard = 0usize;
+    while !cur.is_null() && guard < 4096 {
+        guard += 1;
+        let node = unsafe { &*cur };
+        if !node.name.is_null() {
+            let mut len = 0usize;
+            while len < 256 && unsafe { *node.name.add(len) } != 0 {
+                len += 1;
+            }
+            if len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(node.name, len) };
+                let domain = OsString::from_wide(slice).to_string_lossy().into_owned();
+                out.push(DnsCacheEntry {
+                    domain,
+                    record_type: node.record_type,
+                });
+            }
+        }
+        let next = node.next;
+        unsafe {
+            // Free individual DNS_CACHE_ENTRY allocations via DnsFree(DnsFreeFlat = 0).
+            if !node.name.is_null() {
+                dns_free(node.name as *mut c_void, 0);
+            }
+            dns_free(cur as *mut c_void, 0);
+        }
+        cur = next;
+    }
+    unsafe { FreeLibrary(hmod) };
+    out
+}
+
+#[cfg(not(windows))]
+pub fn snapshot_dns_cache() -> Vec<DnsCacheEntry> {
+    Vec::new()
 }

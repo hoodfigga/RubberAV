@@ -7,12 +7,16 @@ use std::time::Instant;
 
 use crate::archive::{looks_like_gzip, looks_like_zip, scan_gzip_bytes, scan_zip_bytes};
 use crate::cache::{CacheReader, CachedVerdictEntry, ScanCache};
+use crate::doc::{analyze_non_archive_document, analyze_ooxml_bytes, is_ooxml_extension};
 use crate::exclusions::ExclusionSnapshot;
 use crate::pe::{analyze_pe, looks_like_pe};
 use crate::rules::{HashFeedDb, LoadedRulePack};
 use crate::script::{analyze_file_spoofing, analyze_script_content, is_script_extension};
 use crate::signatures::{hex_encode, sha256_bytes, SignatureDb};
-use crate::trust::{file_identity, verify_authenticode, TrustStatus};
+use crate::trust::{
+    enumerate_alternate_streams, extract_embedded_cert_sha256s, file_identity, read_motw,
+    verify_authenticode, TrustStatus,
+};
 use crate::verdict::{Category, FileKind, Finding, Verdict};
 
 #[derive(Debug, Clone)]
@@ -212,8 +216,46 @@ impl ScanEngine {
                 trust = verify_authenticode(path, Some(&file), has_pe_sig_dir);
                 out_certs.push((digest, trust));
             }
+            // Offline CRLSet / blocked-certificate check (catches stolen certs with zero network stall).
+            if has_pe_sig_dir && self.signatures.has_blocked_certs() {
+                for cert_sha in extract_embedded_cert_sha256s(path) {
+                    if let Some(blocked) = self.signatures.check_blocked_cert(&cert_sha) {
+                        trust = TrustStatus::Tampered;
+                        findings.push(blocked);
+                        break;
+                    }
+                }
+            }
             apply_trust_adjustments(trust, &mut findings);
         }
+
+        // NTFS Mark-of-the-Web (:Zone.Identifier) internet-origin weighting & hidden ADS scan.
+        if let Some(motw) = read_motw(path) {
+            let risky_kind = matches!(
+                kind,
+                FileKind::Pe | FileKind::Script | FileKind::Lnk | FileKind::Document | FileKind::Html
+            );
+            if motw.zone_id >= 3 && risky_kind && trust != TrustStatus::Verified && !findings.is_empty()
+            {
+                let origin = motw
+                    .host_url
+                    .as_deref()
+                    .unwrap_or("Internet Zone");
+                findings.push(
+                    Finding::new(
+                        "TRUST.MOTW_INTERNET_ORIGIN",
+                        Category::TrustCheck,
+                        15,
+                        format!(
+                            "Unsigned suspicious file carries NTFS Mark-of-the-Web (ZoneId={}, origin={origin})",
+                            motw.zone_id
+                        ),
+                    )
+                    .with_mitre("T1553.005"),
+                );
+            }
+        }
+        self.scan_hidden_ads(path, cfg, &mut findings);
 
         let verdict = Verdict::from_findings_with_trust(
             path.to_path_buf(),
@@ -296,29 +338,46 @@ impl ScanEngine {
         analyze_file_spoofing(path, is_pe, out);
 
         if is_pe {
-            let has_sig = analyze_pe(path, data, out)
-                .map(|s| s.has_signature_table)
-                .unwrap_or(false);
-            return (FileKind::Pe, has_sig);
+            if let Some(summary) = analyze_pe(path, data, out) {
+                if let Some(ref ih) = summary.imphash {
+                    if let Some(f) = self.signatures.check_imphash(ih) {
+                        out.push(f);
+                    }
+                }
+                return (FileKind::Pe, summary.has_signature_table);
+            }
+            return (FileKind::Pe, false);
         }
 
-        if cfg.scan_archives {
-            if looks_like_zip(data) {
+        if let Some(doc_kind) = analyze_non_archive_document(path, data, out) {
+            return (doc_kind, false);
+        }
+
+        if looks_like_zip(data) {
+            let is_ooxml = is_ooxml_extension(path) || analyze_ooxml_bytes(data, out);
+            if is_ooxml {
+                if is_ooxml_extension(path) {
+                    let _ = analyze_ooxml_bytes(data, out);
+                }
+                return (FileKind::Document, false);
+            }
+            if cfg.scan_archives {
                 let label = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "archive.zip".to_string());
                 scan_zip_bytes(self, &label, data, depth, cfg, out);
-                return (FileKind::Zip, false);
             }
-            if looks_like_gzip(data) {
-                let label = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "archive.gz".to_string());
-                scan_gzip_bytes(self, &label, data, depth, cfg, out);
-                return (FileKind::Gzip, false);
-            }
+            return (FileKind::Zip, false);
+        }
+
+        if cfg.scan_archives && looks_like_gzip(data) {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archive.gz".to_string());
+            scan_gzip_bytes(self, &label, data, depth, cfg, out);
+            return (FileKind::Gzip, false);
         }
 
         if analyze_script_content(path, data, out) || is_script_extension(path) {
@@ -326,6 +385,56 @@ impl ScanEngine {
         }
 
         (FileKind::Other, false)
+    }
+
+    /// Scans non-default NTFS Alternate Data Streams (e.g. `file.txt:payload.exe`) for hidden malware.
+    fn scan_hidden_ads(&self, path: &Path, cfg: &ScanConfig, out: &mut Vec<Finding>) {
+        let streams = enumerate_alternate_streams(path);
+        for stream_suffix in streams {
+            let clean_stream = stream_suffix
+                .strip_suffix(":$DATA")
+                .or_else(|| stream_suffix.strip_suffix(":$data"))
+                .unwrap_or(&stream_suffix);
+            let mut ads_path = path.as_os_str().to_os_string();
+            ads_path.push(clean_stream);
+            let Ok(mut f) = File::open(&ads_path) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            let _ = f.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf);
+            if buf.is_empty() {
+                continue;
+            }
+            let mut ads_findings = Vec::new();
+            let digest = sha256_bytes(&buf);
+            if let Some(hit) = self.signatures.check_hash(&digest) {
+                ads_findings.push(hit);
+            }
+            let virtual_name = PathBuf::from(clean_stream.trim_start_matches(':'));
+            let (ads_kind, _) =
+                self.inspect_buffer_detailed(&virtual_name, &buf, 1, cfg, &mut ads_findings);
+
+            if ads_kind == FileKind::Pe || !ads_findings.is_empty() {
+                let extra = if ads_kind == FileKind::Pe { 65 } else { 40 };
+                out.push(
+                    Finding::new(
+                        "NTFS.HIDDEN_ADS_PAYLOAD",
+                        Category::FileSpoof,
+                        extra,
+                        format!(
+                            "Hidden NTFS Alternate Data Stream '{clean_stream}' conceals {} ({} bytes)",
+                            ads_kind.as_str(),
+                            buf.len()
+                        ),
+                    )
+                    .with_mitre("T1564.004"),
+                );
+                for mut af in ads_findings {
+                    af.detail = format!("[ADS {clean_stream}] {}", af.detail);
+                    out.push(af);
+                }
+            }
+        }
     }
 
     pub fn scan_path(&self, root: &Path, cfg: &ScanConfig) -> (Vec<Verdict>, Vec<(PathBuf, String)>) {

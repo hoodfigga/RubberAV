@@ -16,9 +16,22 @@ const DOCUMENT_OR_MEDIA_EXTS: &[&str] = &[
     "gif", "bmp", "webp", "mp3", "mp4", "wav", "avi", "mkv", "mov",
 ];
 
+/// Non-executable compiled source/doc/config extensions exempt from heuristic script scoring
+/// (exact SHA-256 and signature matching still scan these files).
+const NON_EXEC_SOURCE_EXTS: &[&str] = &[
+    "rs", "c", "cc", "cpp", "cxx", "h", "hpp", "go", "java", "kt", "cs", "swift", "md", "rst",
+    "toml", "yaml", "yml", "json", "lock", "css", "scss", "sql",
+];
+
 pub fn is_script_extension(path: &Path) -> bool {
     ext_lower(path)
         .map(|e| SCRIPT_EXTS.contains(&e.as_str()))
+        .unwrap_or(false)
+}
+
+fn is_non_exec_source_extension(path: &Path) -> bool {
+    ext_lower(path)
+        .map(|e| NON_EXEC_SOURCE_EXTS.contains(&e.as_str()))
         .unwrap_or(false)
 }
 
@@ -31,12 +44,15 @@ pub fn analyze_file_spoofing(path: &Path, is_pe_magic: bool, out: &mut Vec<Findi
 
     // 1. Right-to-Left Override (U+202E) extension masquerading.
     if file_name.contains('\u{202E}') || file_name.contains('\u{202D}') {
-        out.push(Finding::new(
-            "SPOOF.RLO_FILENAME",
-            Category::FileSpoof,
-            75,
-            "Filename contains Unicode BiDi/RLO control character used to spoof extensions",
-        ));
+        out.push(
+            Finding::new(
+                "SPOOF.RLO_FILENAME",
+                Category::FileSpoof,
+                75,
+                "Filename contains Unicode BiDi/RLO control character used to spoof extensions",
+            )
+            .with_mitre("T1036.002"),
+        );
     }
 
     // 2. Double-extension social engineering (e.g. invoice.pdf.exe, report.doc.vbs).
@@ -74,6 +90,9 @@ pub fn analyze_file_spoofing(path: &Path, is_pe_magic: bool, out: &mut Vec<Findi
 
 /// Analyzes script files (and textual payloads) including inline Base64 PowerShell decoding.
 pub fn analyze_script_content(path: &Path, data: &[u8], out: &mut Vec<Finding>) -> bool {
+    if is_non_exec_source_extension(path) {
+        return false;
+    }
     let by_ext = is_script_extension(path);
     let looks_text = looks_like_text(data);
     if !by_ext && !looks_text {
@@ -132,12 +151,15 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         || (lower.contains("bcdedit") && lower.contains("recoveryenabled") && lower.contains("no"))
         || (lower.contains("wbadmin") && lower.contains("delete") && lower.contains("catalog"));
     if destroys_recovery {
-        out.push(Finding::new(
-            "SCRIPT.SHADOWCOPY_DELETE",
-            Category::ScriptHeuristic,
-            70,
-            format!("{prefix}Attempts to delete Volume Shadow Copies or disable Windows recovery"),
-        ));
+        out.push(
+            Finding::new(
+                "SCRIPT.SHADOWCOPY_DELETE",
+                Category::ScriptHeuristic,
+                70,
+                format!("{prefix}Attempts to delete Volume Shadow Copies or disable Windows recovery"),
+            )
+            .with_mitre("T1490"),
+        );
     }
 
     // 2. Download-and-execute cradle.
@@ -154,26 +176,35 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         || (lower.contains("certutil") && lower.contains("urlcache"))
         || (lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")));
     if has_download && has_exec {
-        out.push(Finding::new(
-            "SCRIPT.DOWNLOAD_CRADLE",
-            Category::ScriptHeuristic,
-            55,
-            format!("{prefix}Contains remote download-and-execute cradle"),
-        ));
+        out.push(
+            Finding::new(
+                "SCRIPT.DOWNLOAD_CRADLE",
+                Category::ScriptHeuristic,
+                55,
+                format!("{prefix}Contains remote download-and-execute cradle"),
+            )
+            .with_mitre("T1059.001"),
+        );
     } else if lower.contains("certutil") && lower.contains("urlcache") {
-        out.push(Finding::new(
-            "SCRIPT.LOLBIN_CERTUTIL",
-            Category::ScriptHeuristic,
-            45,
-            format!("{prefix}Uses certutil -urlcache LOLBin download technique"),
-        ));
+        out.push(
+            Finding::new(
+                "SCRIPT.LOLBIN_CERTUTIL",
+                Category::ScriptHeuristic,
+                45,
+                format!("{prefix}Uses certutil -urlcache LOLBin download technique"),
+            )
+            .with_mitre("T1105"),
+        );
     } else if lower.contains("mshta") && (lower.contains("http://") || lower.contains("https://")) {
-        out.push(Finding::new(
-            "SCRIPT.LOLBIN_MSHTA",
-            Category::ScriptHeuristic,
-            50,
-            format!("{prefix}Uses mshta remote script execution LOLBin"),
-        ));
+        out.push(
+            Finding::new(
+                "SCRIPT.LOLBIN_MSHTA",
+                Category::ScriptHeuristic,
+                50,
+                format!("{prefix}Uses mshta remote script execution LOLBin"),
+            )
+            .with_mitre("T1218.005"),
+        );
     }
 
     // 3. Disabling Windows Defender / tampering with AV exclusions.
@@ -181,12 +212,15 @@ fn score_script_text(lower: &str, prefix: &str, out: &mut Vec<Finding>) {
         || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
         || (lower.contains("amsiutils") && lower.contains("setvalue"));
     if tampers_av {
-        out.push(Finding::new(
-            "SCRIPT.AV_TAMPER",
-            Category::ScriptHeuristic,
-            60,
-            format!("{prefix}Attempts to disable real-time AV protection, add exclusions, or patch AMSI"),
-        ));
+        out.push(
+            Finding::new(
+                "SCRIPT.AV_TAMPER",
+                Category::ScriptHeuristic,
+                60,
+                format!("{prefix}Attempts to disable real-time AV protection, add exclusions, or patch AMSI"),
+            )
+            .with_mitre("T1562.001"),
+        );
     }
 
     // 4. Hidden / bypassed PowerShell invocation flags stacked together.

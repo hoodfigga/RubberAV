@@ -41,6 +41,8 @@ struct PatternRule {
 
 pub struct SignatureDb {
     hashes: HashMap<[u8; 32], (String, String)>,
+    imphashes: HashMap<String, (u32, String, String)>,
+    blocked_certs: HashMap<[u8; 32], (u32, String, String)>,
     feed_db: Option<Arc<HashFeedDb>>,
     ac: AhoCorasick,
     pattern_rules: Vec<PatternRule>,
@@ -71,6 +73,16 @@ impl SignatureDb {
 
         for (digest, rule_id, detail) in pack.inline_hashes {
             hashes.insert(digest, (rule_id, detail));
+        }
+
+        let mut imphashes: HashMap<String, (u32, String, String)> = HashMap::new();
+        for ih in pack.imphash_rules {
+            imphashes.insert(ih.imphash, (ih.score, ih.rule_id, ih.detail));
+        }
+
+        let mut blocked_certs: HashMap<[u8; 32], (u32, String, String)> = HashMap::new();
+        for bc in pack.blocked_cert_rules {
+            blocked_certs.insert(bc.cert_sha256, (bc.score, bc.rule_id, bc.detail));
         }
 
         let mut patterns: Vec<Vec<u8>> = Vec::new();
@@ -163,11 +175,33 @@ impl SignatureDb {
 
         Self {
             hashes,
+            imphashes,
+            blocked_certs,
             feed_db,
             ac,
             pattern_rules,
             rules_fingerprint: pack.fingerprint,
         }
+    }
+
+    pub fn check_imphash(&self, imphash: &str) -> Option<Finding> {
+        let (score, rule_id, detail) = self.imphashes.get(imphash)?;
+        Some(
+            Finding::new(rule_id.as_str(), Category::Signature, *score, detail.as_str())
+                .with_mitre("T1027"),
+        )
+    }
+
+    pub fn check_blocked_cert(&self, cert_sha256: &[u8; 32]) -> Option<Finding> {
+        let (score, rule_id, detail) = self.blocked_certs.get(cert_sha256)?;
+        Some(
+            Finding::new(rule_id.as_str(), Category::TrustCheck, *score, detail.as_str())
+                .with_mitre("T1553.002"),
+        )
+    }
+
+    pub fn has_blocked_certs(&self) -> bool {
+        !self.blocked_certs.is_empty()
     }
 
     /// Effective rules version combining built-in engine version and loaded external rule fingerprint.

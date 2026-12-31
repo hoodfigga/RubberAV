@@ -1,0 +1,378 @@
+//! Pure-Rust content parsers for common initial-access delivery formats:
+//! - Binary Windows Shortcut (`.lnk` / MS-SHLLINK)
+//! - Office Open XML (`.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`) macros, remote templates & DDE
+//! - PDF structural active-action & embedded-payload heuristics
+//! - HTML/HTA/SVG smuggling droppers
+
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+use zip::ZipArchive;
+
+use crate::verdict::{Category, FileKind, Finding};
+
+const LNK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+const OOXML_EXTS: &[&str] = &["docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "dotm", "xltm"];
+const HTML_EXTS: &[&str] = &["html", "htm", "hta", "svg", "xhtml"];
+
+/// Returns `true` if `data` starts with the binary MS-SHLLINK `.lnk` header.
+pub fn looks_like_lnk(data: &[u8]) -> bool {
+    data.len() >= 76 && &data[0..4] == &[0x4C, 0x00, 0x00, 0x00] && data[4..20] == LNK_CLSID
+}
+
+pub fn looks_like_pdf(data: &[u8]) -> bool {
+    data.len() >= 5 && (&data[..5] == b"%PDF-" || data[..data.len().min(1024)].windows(5).any(|w| w == b"%PDF-"))
+}
+
+pub fn is_ooxml_extension(path: &Path) -> bool {
+    ext_lower(path)
+        .map(|e| OOXML_EXTS.contains(&e.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_html_extension(path: &Path) -> bool {
+    ext_lower(path)
+        .map(|e| HTML_EXTS.contains(&e.as_str()))
+        .unwrap_or(false)
+}
+
+/// Inspects `.lnk`, PDF, and HTML/HTA smuggling files. Returns the detected `FileKind` if matched.
+pub fn analyze_non_archive_document(
+    path: &Path,
+    data: &[u8],
+    out: &mut Vec<Finding>,
+) -> Option<FileKind> {
+    if looks_like_lnk(data) {
+        analyze_lnk(data, out);
+        return Some(FileKind::Lnk);
+    }
+    if looks_like_pdf(data) {
+        analyze_pdf(data, out);
+        return Some(FileKind::Pdf);
+    }
+    if is_html_extension(path) {
+        analyze_html_smuggling(data, out);
+        return Some(FileKind::Html);
+    }
+    None
+}
+
+/// Parses a binary Windows `.lnk` (MS-SHLLINK) shortcut and flags weaponized phishing lures.
+pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
+    if !looks_like_lnk(data) {
+        return;
+    }
+    let link_flags = u32::from_le_bytes(data[20..24].try_into().unwrap());
+    let show_cmd = u32::from_le_bytes(data[60..64].try_into().unwrap());
+
+    let has_idlist = (link_flags & 0x0001) != 0;
+    let has_link_info = (link_flags & 0x0002) != 0;
+    let has_name = (link_flags & 0x0004) != 0;
+    let has_rel_path = (link_flags & 0x0008) != 0;
+    let has_working_dir = (link_flags & 0x0010) != 0;
+    let has_arguments = (link_flags & 0x0020) != 0;
+    let has_icon_loc = (link_flags & 0x0040) != 0;
+    let is_unicode = (link_flags & 0x0080) != 0;
+
+    let mut off = 76usize;
+    if has_idlist {
+        if off + 2 > data.len() {
+            return;
+        }
+        let sz = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off = off.saturating_add(2 + sz);
+    }
+    if has_link_info {
+        if off + 4 > data.len() {
+            return;
+        }
+        let sz = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        off = off.saturating_add(sz);
+    }
+
+    let mut read_counted = |present: bool| -> String {
+        if !present || off + 2 > data.len() {
+            return String::new();
+        }
+        let chars = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2;
+        if is_unicode {
+            let bytes = chars.saturating_mul(2);
+            let end = off.saturating_add(bytes).min(data.len());
+            let u16s: Vec<u16> = data[off..end]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            off = end;
+            String::from_utf16_lossy(&u16s)
+        } else {
+            let end = off.saturating_add(chars).min(data.len());
+            let s = String::from_utf8_lossy(&data[off..end]).into_owned();
+            off = end;
+            s
+        }
+    };
+
+    let _name = read_counted(has_name);
+    let rel_path = read_counted(has_rel_path);
+    let _work_dir = read_counted(has_working_dir);
+    let args = read_counted(has_arguments);
+    let _icon = read_counted(has_icon_loc);
+
+    let combined = format!("{rel_path} {args}");
+    let lower = combined.to_ascii_lowercase();
+
+    const LOLBINS: &[&str] = &[
+        "powershell",
+        "pwsh",
+        "mshta",
+        "cmd.exe",
+        "wscript",
+        "cscript",
+        "conhost",
+        "rundll32",
+        "regsvr32",
+        "certutil",
+        "bitsadmin",
+        "forfiles",
+    ];
+    let invokes_lolbin = LOLBINS.iter().any(|l| lower.contains(l));
+    let hidden_window = show_cmd == 7; // SW_SHOWMINNOACTIVE
+    let padded_args = args.contains("        ") && args.len() > 80;
+    let remote_url = lower.contains("http://") || lower.contains("https://") || lower.contains("\\\\");
+
+    if invokes_lolbin {
+        let mut score = 50u32;
+        let mut reasons = vec!["invokes script host / LOLBin"];
+        if hidden_window {
+            score += 20;
+            reasons.push("minimized/hidden window");
+        }
+        if padded_args {
+            score += 20;
+            reasons.push("whitespace-padded arguments");
+        }
+        if remote_url {
+            score += 20;
+            reasons.push("remote URL or UNC target");
+        }
+        out.push(
+            Finding::new(
+                "LNK.WEAPONIZED_SHORTCUT",
+                Category::ScriptHeuristic,
+                score.min(90),
+                format!("Weaponized .lnk shortcut ({})", reasons.join(", ")),
+            )
+            .with_mitre("T1204.002"),
+        );
+    } else if padded_args && hidden_window {
+        out.push(
+            Finding::new(
+                "LNK.OBFUSCATED_ARGS",
+                Category::ScriptHeuristic,
+                45,
+                "Shortcut conceals command-line arguments with whitespace padding and hidden window",
+            )
+            .with_mitre("T1547.009"),
+        );
+    }
+}
+
+/// Inspects Office Open XML (ZIP-backed `.docx`/`.docm`/`.xlsx`/`.xlsm`/`.pptx`) structure
+/// for VBA auto-execution macros, external template injection, and Excel DDE/formula execution.
+pub fn analyze_ooxml_bytes(data: &[u8], out: &mut Vec<Finding>) -> bool {
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(data)) else {
+        return false;
+    };
+
+    let mut is_ooxml = false;
+    let mut has_vba = false;
+    let mut vba_autoexec = false;
+    let mut remote_template = false;
+    let mut excel_dde = false;
+
+    let count = archive.len().min(256);
+    for idx in 0..count {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            continue;
+        };
+        let name = entry.name().to_ascii_lowercase();
+        if name == "[content_types].xml"
+            || name.starts_with("word/")
+            || name.starts_with("xl/")
+            || name.starts_with("ppt/")
+        {
+            is_ooxml = true;
+        }
+
+        // Cap individual XML/VBA inspection to 2 MiB to prevent memory abuse.
+        let mut buf = Vec::new();
+        if name.ends_with("vbaproject.bin") {
+            has_vba = true;
+            let _ = entry.by_ref().take(2 * 1024 * 1024).read_to_end(&mut buf);
+            let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            let auto_hit = [
+                "autoopen",
+                "auto_open",
+                "document_open",
+                "workbook_open",
+                "autoexec",
+            ]
+            .iter()
+            .any(|t| low.contains(t));
+            let exec_hit = [
+                "wscript.shell",
+                "createobject",
+                "powershell",
+                "shell(",
+                "urldownloadtofile",
+                "cmd.exe",
+            ]
+            .iter()
+            .any(|t| low.contains(t));
+            if auto_hit && exec_hit {
+                vba_autoexec = true;
+            }
+        } else if name.ends_with(".rels") {
+            let _ = entry.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            if low.contains("targetmode=\"external\"")
+                && (low.contains("attachedtemplate") || low.contains("oleobject") || low.contains("mhtml:"))
+                && (low.contains("http://") || low.contains("https://") || low.contains("file://"))
+            {
+                remote_template = true;
+            }
+        } else if name.ends_with(".xml") && (name.starts_with("word/") || name.starts_with("xl/")) {
+            let _ = entry.by_ref().take(512 * 1024).read_to_end(&mut buf);
+            let low = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            if low.contains("ddeauto")
+                || (low.contains("cmd|") && low.contains("!a0"))
+                || (low.contains("=exec(") && (low.contains("powershell") || low.contains("cmd")))
+            {
+                excel_dde = true;
+            }
+        }
+    }
+
+    if vba_autoexec {
+        out.push(
+            Finding::new(
+                "DOC.VBA_AUTOEXEC_MACRO",
+                Category::ScriptHeuristic,
+                75,
+                "Office document contains VBA macro combining auto-execution trigger with shell/download API",
+            )
+            .with_mitre("T1566.001"),
+        );
+    } else if has_vba {
+        out.push(
+            Finding::new(
+                "DOC.CONTAINS_VBA_MACRO",
+                Category::ScriptHeuristic,
+                20,
+                "Office document embeds compiled VBA macro stream (vbaProject.bin)",
+            )
+            .with_mitre("T1566.001"),
+        );
+    }
+    if remote_template {
+        out.push(
+            Finding::new(
+                "DOC.REMOTE_TEMPLATE_INJECTION",
+                Category::ScriptHeuristic,
+                75,
+                "Office relationships XML loads an external remote template or OLE payload",
+            )
+            .with_mitre("T1221"),
+        );
+    }
+    if excel_dde {
+        out.push(
+            Finding::new(
+                "DOC.DDE_FORMULA_EXEC",
+                Category::ScriptHeuristic,
+                75,
+                "Office XML embeds DDEAUTO / command-execution formula",
+            )
+            .with_mitre("T1559.002"),
+        );
+    }
+
+    is_ooxml
+}
+
+/// Scans PDF structure for active JavaScript, Launch, OpenAction, and embedded payload combos.
+pub fn analyze_pdf(data: &[u8], out: &mut Vec<Finding>) {
+    let slice = &data[..data.len().min(2 * 1024 * 1024)];
+    let text = String::from_utf8_lossy(slice);
+    let has_js = text.contains("/JavaScript") || text.contains("/JS ") || text.contains("/JS(") || text.contains("/JS<");
+    let has_auto = text.contains("/OpenAction") || text.contains("/AA ") || text.contains("/AA<<");
+    let has_launch = text.contains("/Launch");
+    let has_embed = text.contains("/EmbeddedFile");
+
+    if has_launch {
+        out.push(
+            Finding::new(
+                "PDF.LAUNCH_ACTION",
+                Category::ScriptHeuristic,
+                70,
+                "PDF contains /Launch action capable of executing external binaries",
+            )
+            .with_mitre("T1204.002"),
+        );
+    }
+    if has_js && has_auto {
+        out.push(
+            Finding::new(
+                "PDF.AUTO_JAVASCRIPT",
+                Category::ScriptHeuristic,
+                65,
+                "PDF combines /JavaScript payload with automatic trigger (/OpenAction or /AA)",
+            )
+            .with_mitre("T1204.002"),
+        );
+    } else if has_js && has_embed {
+        out.push(
+            Finding::new(
+                "PDF.JS_WITH_EMBEDDED_FILE",
+                Category::ScriptHeuristic,
+                55,
+                "PDF combines /JavaScript with /EmbeddedFile attachment",
+            )
+            .with_mitre("T1027.009"),
+        );
+    }
+}
+
+/// Detects HTML/HTA/SVG smuggling droppers assembling payloads client-side via `atob` + `Blob`.
+pub fn analyze_html_smuggling(data: &[u8], out: &mut Vec<Finding>) {
+    let slice = &data[..data.len().min(2 * 1024 * 1024)];
+    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+
+    let has_script = lower.contains("<script") || lower.contains("hta:application");
+    let has_decode = lower.contains("atob(") || lower.contains("fromcharcode(");
+    let has_blob = (lower.contains("new blob(") || lower.contains("uint8array"))
+        && (lower.contains("createobjecturl") || lower.contains("mssaveoropenblob"));
+    let has_autodl = lower.contains(".download") || lower.contains(".click()");
+
+    if has_script && has_decode && has_blob && has_autodl {
+        out.push(
+            Finding::new(
+                "HTML.SMUGGLING_DROPPER",
+                Category::ScriptHeuristic,
+                70,
+                "HTML/SVG script reconstructs a binary payload via atob + Blob + programmatic download",
+            )
+            .with_mitre("T1027.006"),
+        );
+    }
+}
+
+fn ext_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}

@@ -136,6 +136,114 @@ fn decode_task_xml_bytes(raw: &[u8]) -> String {
     }
 }
 
+/// Evaluates normalized driverless ETW events (WMI persistence 5861, BITS 3/16403,
+/// in-memory .NET assembly load 151, or PowerShell ScriptBlock 4104).
+pub fn evaluate_etw_event(
+    provider: &str,
+    event_id: u16,
+    pid: u32,
+    text_payload: &str,
+) -> Option<BehaviorAlert> {
+    let lower = text_payload.to_ascii_lowercase();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let preview: String = text_payload.chars().take(180).collect();
+
+    match (provider, event_id) {
+        ("powershell", 4104 | 4103) => evaluate_powershell_scriptblock(pid, text_payload),
+        ("wmi", 5861) => {
+            let has_consumer = lower.contains("commandlineeventconsumer")
+                || lower.contains("activescripteventconsumer")
+                || lower.contains("powershell")
+                || lower.contains("mshta");
+            let score = if has_consumer { 85 } else { 55 };
+            Some(BehaviorAlert {
+                timestamp: ts,
+                source: "etw_wmi",
+                pid: Some(pid),
+                subject: format!("WMI EventSubscription Persistence (pid={pid})"),
+                detail_line: preview,
+                score,
+                severity: Severity::from_score(score),
+                findings: vec![Finding::new(
+                    "ETW.WMI_PERMANENT_SUBSCRIPTION",
+                    Category::Behavior,
+                    score,
+                    "WMI permanent FilterToConsumerBinding created (fileless persistence)",
+                )
+                .with_mitre("T1546.003")],
+                terminated: false,
+            })
+        }
+        ("bits", 3 | 16403) => {
+            let risky = lower.contains(".exe")
+                || lower.contains(".dll")
+                || lower.contains(".ps1")
+                || lower.contains(".hta")
+                || lower.contains("\\temp\\")
+                || lower.contains("\\users\\public\\");
+            if !risky {
+                return None;
+            }
+            Some(BehaviorAlert {
+                timestamp: ts,
+                source: "etw_bits",
+                pid: Some(pid),
+                subject: format!("Suspicious BITS Transfer Job (pid={pid})"),
+                detail_line: preview,
+                score: 65,
+                severity: Severity::Suspicious,
+                findings: vec![Finding::new(
+                    "ETW.BITS_EXECUTABLE_TRANSFER",
+                    Category::Behavior,
+                    65,
+                    "BITS client queued executable/script payload into high-risk directory",
+                )
+                .with_mitre("T1197")],
+                terminated: false,
+            })
+        }
+        ("dotnet", 151) => {
+            // In-memory .NET Assembly.Load(byte[]) often has empty path or known offensive assembly names.
+            let suspicious_asm = [
+                "rubeus",
+                "seatbelt",
+                "sharphound",
+                "sharpkatz",
+                "safetykatz",
+                "mimikatz",
+                "donut",
+                "covenant",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            if !suspicious_asm {
+                return None;
+            }
+            Some(BehaviorAlert {
+                timestamp: ts,
+                source: "etw_dotnet",
+                pid: Some(pid),
+                subject: format!("Suspicious .NET In-Memory Assembly Load (pid={pid})"),
+                detail_line: preview,
+                score: 85,
+                severity: Severity::Malicious,
+                findings: vec![Finding::new(
+                    "ETW.DOTNET_OFFENSIVE_ASSEMBLY",
+                    Category::Behavior,
+                    85,
+                    "Known offensive C# assembly loaded into .NET runtime",
+                )
+                .with_mitre("T1620")],
+                terminated: false,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Evaluates a deobfuscated PowerShell ScriptBlock (ETW Event 4104) through the script engine.
 pub fn evaluate_powershell_scriptblock(pid: u32, script_text: &str) -> Option<BehaviorAlert> {
     let mut findings = Vec::new();
@@ -235,6 +343,27 @@ where
         data3: 0x422B,
         data4: [0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16],
     };
+    // Microsoft-Windows-WMI-Activity {1418EF04-B0B4-4623-BF7E-D74AB47BBDAA}
+    const WMI_GUID: GUID = GUID {
+        data1: 0x1418EF04,
+        data2: 0xB0B4,
+        data3: 0x4623,
+        data4: [0xBF, 0x7E, 0xD7, 0x4A, 0xB4, 0x7B, 0xBD, 0xAA],
+    };
+    // Microsoft-Windows-Bits-Client {EF1CC15B-46C1-414E-BB95-E76B077BD51E}
+    const BITS_GUID: GUID = GUID {
+        data1: 0xEF1CC15B,
+        data2: 0x46C1,
+        data3: 0x414E,
+        data4: [0xBB, 0x95, 0xE7, 0x6B, 0x07, 0x7B, 0xD5, 0x1E],
+    };
+    // Microsoft-Windows-DotNETRuntime {E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4}
+    const DOTNET_GUID: GUID = GUID {
+        data1: 0xE13C0D23,
+        data2: 0xCCBC,
+        data3: 0x4E12,
+        data4: [0x93, 0x1B, 0xD9, 0xCC, 0x2E, 0xEE, 0x27, 0xE4],
+    };
 
     static ETW_CB: OnceLock<std::sync::Mutex<Option<Arc<dyn Fn(BehaviorAlert) + Send + Sync>>>> =
         OnceLock::new();
@@ -265,31 +394,27 @@ where
         return Err(format!("StartTraceW failed (Win32 error {st})"));
     }
 
-    // Enable PowerShell ScriptBlock & Kernel-Process providers.
-    let _ = unsafe {
-        EnableTraceEx2(
-            session_handle,
-            &PS_GUID,
-            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-            TRACE_LEVEL_INFORMATION as u8,
-            0x0000_0000_0000_0001,
-            0,
-            0,
-            null(),
-        )
-    };
-    let _ = unsafe {
-        EnableTraceEx2(
-            session_handle,
-            &KERNEL_PROC_GUID,
-            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-            TRACE_LEVEL_INFORMATION as u8,
-            0x10, // WINEVENT_KEYWORD_PROCESS
-            0,
-            0,
-            null(),
-        )
-    };
+    // Enable driverless ETW providers (PowerShell 4103/4104, Kernel-Process 1/5, WMI 5861, BITS 3/16403, .NET 151).
+    for &(guid, keywords) in &[
+        (PS_GUID, 0x0000_0000_0000_0001u64),
+        (KERNEL_PROC_GUID, 0x50u64), // Process (0x10) + Image Load (0x40)
+        (WMI_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
+        (BITS_GUID, 0xFFFF_FFFF_FFFF_FFFFu64),
+        (DOTNET_GUID, 0x0000_0000_0000_0008u64), // LoaderKeyword (Assembly Load)
+    ] {
+        let _ = unsafe {
+            EnableTraceEx2(
+                session_handle,
+                &guid,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                keywords,
+                0,
+                0,
+                null(),
+            )
+        };
+    }
 
     unsafe extern "system" fn event_callback(record: *mut EVENT_RECORD) {
         if record.is_null() {
@@ -298,22 +423,38 @@ where
         let rec = unsafe { &*record };
         let event_id = rec.EventHeader.EventDescriptor.Id;
         let pid = rec.EventHeader.ProcessId;
-        // PowerShell Event 4104 (ScriptBlock Logging): scan UTF-16LE user payload for script indicators.
-        if event_id == 4104 && !rec.UserData.is_null() && rec.UserDataLength >= 16 {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
-            };
-            let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
-                .collect();
-            let text = String::from_utf16_lossy(&u16s);
-            if let Some(alert) = evaluate_powershell_scriptblock(pid, &text) {
-                if let Some(slot) = ETW_CB.get() {
-                    if let Some(cb) = slot.lock().unwrap().as_ref() {
-                        cb(alert);
-                    }
+        let prov_d1 = rec.EventHeader.ProviderId.data1;
+
+        let provider_tag = match prov_d1 {
+            0xA0C1853B => "powershell",
+            0x1418EF04 => "wmi",
+            0xEF1CC15B => "bits",
+            0xE13C0D23 => "dotnet",
+            _ => return,
+        };
+
+        if !matches!(
+            (provider_tag, event_id),
+            ("powershell", 4103 | 4104) | ("wmi", 5861) | ("bits", 3 | 16403) | ("dotnet", 151)
+        ) || rec.UserData.is_null()
+            || rec.UserDataLength < 8
+        {
+            return;
+        }
+
+        let bytes = unsafe {
+            std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
+        };
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .filter(|&w| w == b'\n' as u16 || w == b'\r' as u16 || (0x20..0x7F).contains(&w))
+            .collect();
+        let text = String::from_utf16_lossy(&u16s);
+        if let Some(alert) = evaluate_etw_event(provider_tag, event_id, pid, &text) {
+            if let Some(slot) = ETW_CB.get() {
+                if let Some(cb) = slot.lock().unwrap().as_ref() {
+                    cb(alert);
                 }
             }
         }

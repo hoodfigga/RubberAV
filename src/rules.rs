@@ -5,6 +5,9 @@
 //!   pattern <score:1..100> <rule_id> <ascii-pattern> | <detail>
 //!   hex <score:1..100> <rule_id> <even-hex-bytes> | <detail>
 //!   ip <score:1..100> <rule_id> <ipv4> | <detail>
+//!   domain <score:1..100> <rule_id> <domain-or-suffix> | <detail>
+//!   imphash <32-hex-md5> <score:1..100> <rule_id> | <detail>
+//!   blocked_cert <64-hex-sha256> <score:1..100> <rule_id> | <detail>
 //!
 //! Large third-party SHA-256 feeds (e.g. MalwareBazaar / Abuse.ch CSV or plain hex lists) are stored
 //! in `rules_hashes.redb` so 100k+ hashes use near-zero RAM during scanning.
@@ -33,12 +36,39 @@ pub struct ExternalIpRule {
     pub detail: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalDomainRule {
+    pub domain: String,
+    pub rule_id: String,
+    pub score: u32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalImphashRule {
+    pub imphash: String,
+    pub rule_id: String,
+    pub score: u32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalBlockedCertRule {
+    pub cert_sha256: [u8; 32],
+    pub rule_id: String,
+    pub score: u32,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LoadedRulePack {
     pub files_loaded: Vec<PathBuf>,
     pub inline_hashes: Vec<([u8; 32], String, String)>,
     pub patterns: Vec<ExternalPatternRule>,
     pub ip_rules: Vec<ExternalIpRule>,
+    pub domain_rules: Vec<ExternalDomainRule>,
+    pub imphash_rules: Vec<ExternalImphashRule>,
+    pub blocked_cert_rules: Vec<ExternalBlockedCertRule>,
     /// Deterministic 32-bit fingerprint of all loaded external rules + hash feed generation.
     pub fingerprint: u32,
 }
@@ -315,6 +345,73 @@ pub fn parse_rules_text(text: &str, pack: &mut LoadedRulePack) -> Result<(), Str
                     detail,
                 });
             }
+            "domain" => {
+                let score: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&s| (1..=100).contains(&s))
+                    .ok_or_else(|| format!("Line {}: invalid domain score (1-100)", lineno + 1))?;
+                let rule_id = parts
+                    .next()
+                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
+                let dom = parts
+                    .next()
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|s| s.contains('.') && s.len() <= 253)
+                    .ok_or_else(|| format!("Line {}: invalid domain", lineno + 1))?;
+                pack.domain_rules.push(ExternalDomainRule {
+                    domain: dom,
+                    rule_id: rule_id.to_string(),
+                    score,
+                    detail,
+                });
+            }
+            "imphash" => {
+                let md5 = parts
+                    .next()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| format!("Line {}: invalid 32-hex imphash", lineno + 1))?;
+                let score: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&s| (1..=100).contains(&s))
+                    .ok_or_else(|| format!("Line {}: invalid imphash score (1-100)", lineno + 1))?;
+                let rule_id = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
+                pack.imphash_rules.push(ExternalImphashRule {
+                    imphash: md5,
+                    rule_id: rule_id.to_string(),
+                    score,
+                    detail,
+                });
+            }
+            "blocked_cert" => {
+                let hex = parts
+                    .next()
+                    .ok_or_else(|| format!("Line {}: missing cert SHA-256", lineno + 1))?;
+                let score: u32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&s| (1..=100).contains(&s))
+                    .ok_or_else(|| format!("Line {}: invalid blocked_cert score (1-100)", lineno + 1))?;
+                let rule_id = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Line {}: missing rule_id", lineno + 1))?;
+                let cert_sha256 = parse_sha256_hex(hex)
+                    .map_err(|e| format!("Line {}: {e}", lineno + 1))?;
+                pack.blocked_cert_rules.push(ExternalBlockedCertRule {
+                    cert_sha256,
+                    rule_id: rule_id.to_string(),
+                    score,
+                    detail,
+                });
+            }
             other => {
                 return Err(format!("Line {}: unknown rule directive '{other}'", lineno + 1));
             }
@@ -418,6 +515,83 @@ pub fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
         out.push((hi << 4) | lo);
     }
     Ok(out)
+}
+
+/// Pre-activation rule staging & smoke-test report (inspired by `testinitsigs.exe`).
+#[derive(Debug, Clone)]
+pub struct RuleTestReport {
+    pub files_checked: usize,
+    pub total_rules: usize,
+    pub warnings: Vec<String>,
+    pub clean_corpus_fps: usize,
+    pub synthetic_detected: bool,
+    pub passed: bool,
+}
+
+/// Validates external `.rules` files in an isolated dry-run before live activation:
+/// checks syntax, Ed25519 signatures (if `verify_pubkey` is set), flags dangerously short
+/// patterns (< 6 bytes) that could trigger false-positive storms, and runs a built-in
+/// clean + synthetic smoke corpus.
+pub fn test_rules_dir(
+    rules_dir: &Path,
+    verify_pubkey: Option<&Path>,
+) -> Result<RuleTestReport, String> {
+    let pack = load_rules_dir(rules_dir, verify_pubkey, 0)?;
+    let mut warnings = Vec::new();
+
+    for p in &pack.patterns {
+        if p.bytes.len() < 6 {
+            warnings.push(format!(
+                "Rule '{}' pattern is only {} bytes (< 6 bytes risks false-positive storms)",
+                p.rule_id,
+                p.bytes.len()
+            ));
+        }
+    }
+
+    let files_checked = pack.files_loaded.len();
+    let total_rules = pack.inline_hashes.len()
+        + pack.patterns.len()
+        + pack.ip_rules.len()
+        + pack.domain_rules.len()
+        + pack.imphash_rules.len()
+        + pack.blocked_cert_rules.len();
+
+    let engine = crate::scanner::ScanEngine::with_rules(pack, None);
+    let cfg = crate::scanner::ScanConfig::default();
+
+    // Smoke-test benign samples to guarantee new rules do not cause false positives on common text/data.
+    let benign_samples: &[(&str, &[u8])] = &[
+        ("readme.txt", b"Hello world, this is a benign user document.\r\n"),
+        ("config.json", b"{\"version\":\"1.2.0\",\"enabled\":true,\"items\":[1,2,3]}\n"),
+        ("main.rs", b"fn main() { println!(\"hello\"); }\n"),
+        ("notes.csv", b"date,amount,note\n2026-01-01,42.50,lunch\n"),
+    ];
+    let mut clean_corpus_fps = 0usize;
+    for &(name, data) in benign_samples {
+        let v = engine.scan_bytes(Path::new(name), data, &cfg);
+        if v.severity != crate::verdict::Severity::Clean {
+            clean_corpus_fps += 1;
+            warnings.push(format!(
+                "False positive on benign smoke sample '{name}' (score={})",
+                v.score
+            ));
+        }
+    }
+
+    let eicar = crate::signatures::decode_eicar_for_test();
+    let synth_verdict = engine.scan_bytes(Path::new("smoke.com"), &eicar, &cfg);
+    let synthetic_detected = synth_verdict.severity == crate::verdict::Severity::Malicious;
+
+    let passed = warnings.is_empty() && clean_corpus_fps == 0 && synthetic_detected;
+    Ok(RuleTestReport {
+        files_checked,
+        total_rules,
+        warnings,
+        clean_corpus_fps,
+        synthetic_detected,
+        passed,
+    })
 }
 
 fn nibble(b: u8) -> Option<u8> {

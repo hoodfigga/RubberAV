@@ -343,6 +343,185 @@ fn classify_wintrust_status(code: u32) -> TrustStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MotwInfo {
+    pub zone_id: u32,
+    pub host_url: Option<String>,
+    pub referrer_url: Option<String>,
+}
+
+/// Reads the NTFS `:Zone.Identifier` Mark-of-the-Web alternate data stream if present.
+/// ZoneId=3 indicates Internet download; ZoneId=4 indicates Restricted Sites.
+#[cfg(windows)]
+pub fn read_motw(path: &Path) -> Option<MotwInfo> {
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let text = std::fs::read_to_string(ads).ok()?;
+    parse_zone_identifier(&text)
+}
+
+#[cfg(not(windows))]
+pub fn read_motw(_path: &Path) -> Option<MotwInfo> {
+    None
+}
+
+pub fn parse_zone_identifier(text: &str) -> Option<MotwInfo> {
+    let mut zone_id: Option<u32> = None;
+    let mut host_url = None;
+    let mut referrer_url = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("ZoneId") {
+                zone_id = v.parse::<u32>().ok();
+            } else if k.eq_ignore_ascii_case("HostUrl") && !v.is_empty() {
+                host_url = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("ReferrerUrl") && !v.is_empty() {
+                referrer_url = Some(v.to_string());
+            }
+        }
+    }
+    Some(MotwInfo {
+        zone_id: zone_id?,
+        host_url,
+        referrer_url,
+    })
+}
+
+/// Enumerates non-default NTFS Alternate Data Streams (excluding `::$DATA` and `:Zone.Identifier:$DATA`).
+#[cfg(windows)]
+pub fn enumerate_alternate_streams(path: &Path) -> Vec<String> {
+    use std::ffi::{c_void, OsString};
+    use std::mem::zeroed;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+        WIN32_FIND_STREAM_DATA,
+    };
+
+    let wide = to_wide_null(path);
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { zeroed() };
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FindStreamInfoStandard,
+            (&mut data as *mut WIN32_FIND_STREAM_DATA) as *mut c_void,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Vec::new();
+    }
+
+    let mut streams = Vec::new();
+    loop {
+        let end = data
+            .cStreamName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cStreamName.len());
+        let name = OsString::from_wide(&data.cStreamName[..end])
+            .to_string_lossy()
+            .into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower != "::$data"
+            && lower != ":zone.identifier:$data"
+            && lower != ":smartscreen:$data"
+            && !name.is_empty()
+        {
+            streams.push(name);
+            if streams.len() >= 16 {
+                break;
+            }
+        }
+        let ok = unsafe {
+            FindNextStreamW(
+                handle,
+                (&mut data as *mut WIN32_FIND_STREAM_DATA) as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(handle) };
+    streams
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_alternate_streams(_path: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+/// Extracts all embedded Authenticode certificate SHA-256 thumbprints from a signed PE file
+/// offline via `CryptQueryObject` for CRLSet / blocklist verification with zero network stalls.
+#[cfg(windows)]
+pub fn extract_embedded_cert_sha256s(path: &Path) -> Vec<[u8; 32]> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertGetCertificateContextProperty,
+        CryptMsgClose, CryptQueryObject, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA256_HASH_PROP_ID,
+    };
+
+    let wide = to_wide_null(path);
+    let mut h_store = null_mut();
+    let mut h_msg = null_mut();
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut h_store,
+            &mut h_msg,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    let mut hashes = Vec::new();
+    if !h_store.is_null() {
+        let mut ctx = unsafe { CertEnumCertificatesInStore(h_store, null()) };
+        while !ctx.is_null() {
+            let mut sha = [0u8; 32];
+            let mut len = 32u32;
+            let got = unsafe {
+                CertGetCertificateContextProperty(
+                    ctx,
+                    CERT_SHA256_HASH_PROP_ID,
+                    sha.as_mut_ptr() as *mut c_void,
+                    &mut len,
+                )
+            };
+            if got != 0 && len == 32 {
+                hashes.push(sha);
+            }
+            ctx = unsafe { CertEnumCertificatesInStore(h_store, ctx) };
+        }
+        unsafe { CertCloseStore(h_store, 0) };
+    }
+    if !h_msg.is_null() {
+        unsafe { CryptMsgClose(h_msg) };
+    }
+    hashes
+}
+
+#[cfg(not(windows))]
+pub fn extract_embedded_cert_sha256s(_path: &Path) -> Vec<[u8; 32]> {
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

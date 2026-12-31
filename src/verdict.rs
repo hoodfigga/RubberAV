@@ -43,6 +43,7 @@ pub enum Category {
     ArchiveGuard,
     TrustCheck,
     Behavior,
+    MemoryHeuristic,
 }
 
 impl Category {
@@ -55,6 +56,7 @@ impl Category {
             Category::ArchiveGuard => "archive_guard",
             Category::TrustCheck => "trust_check",
             Category::Behavior => "behavior",
+            Category::MemoryHeuristic => "memory_heuristic",
         }
     }
 }
@@ -65,6 +67,10 @@ pub enum FileKind {
     Script,
     Zip,
     Gzip,
+    Document,
+    Lnk,
+    Pdf,
+    Html,
     Other,
 }
 
@@ -75,6 +81,10 @@ impl FileKind {
             FileKind::Script => "SCRIPT",
             FileKind::Zip => "ZIP",
             FileKind::Gzip => "GZIP",
+            FileKind::Document => "DOC",
+            FileKind::Lnk => "LNK",
+            FileKind::Pdf => "PDF",
+            FileKind::Html => "HTML",
             FileKind::Other => "OTHER",
         }
     }
@@ -86,6 +96,7 @@ pub struct Finding {
     pub category: Category,
     pub score: u32,
     pub detail: String,
+    pub mitre: Option<String>,
 }
 
 impl Finding {
@@ -100,7 +111,13 @@ impl Finding {
             category,
             score,
             detail: detail.into(),
+            mitre: None,
         }
+    }
+
+    pub fn with_mitre(mut self, technique: impl Into<String>) -> Self {
+        self.mitre = Some(technique.into());
+        self
     }
 }
 
@@ -214,10 +231,14 @@ impl Verdict {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"detail\":\"{}\"}}",
+                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
                 json_escape(&f.rule_id),
                 f.category.as_str(),
                 f.score,
+                f.mitre
+                    .as_deref()
+                    .map(|m| format!("\"{}\"", json_escape(m)))
+                    .unwrap_or_else(|| "null".to_string()),
                 json_escape(&f.detail),
             ));
         }

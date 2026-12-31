@@ -12,7 +12,7 @@ use crate::trust::{FileIdentity, TrustStatus};
 use crate::verdict::{Category, FileKind, Finding, Verdict};
 
 /// Bump whenever detection rules or scoring logic change to invalidate stale cached verdicts.
-pub const RULES_VERSION: u32 = 2;
+pub const RULES_VERSION: u32 = 3;
 
 /// Cached Authenticode trust entries expire after 7 days so revoked certs are re-checked.
 const CERT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -176,12 +176,15 @@ fn encode_verdict_entry(e: &CachedVerdictEntry) -> Vec<u8> {
     for f in e.findings.iter().take(32) {
         let id_bytes = f.rule_id.as_bytes();
         let det_bytes = f.detail.as_bytes();
+        let mitre_bytes = f.mitre.as_deref().unwrap_or("").as_bytes();
         out.push(cat_to_u8(f.category));
         out.extend_from_slice(&f.score.to_le_bytes());
         out.extend_from_slice(&(id_bytes.len().min(255) as u16).to_le_bytes());
         out.extend_from_slice(&id_bytes[..id_bytes.len().min(255)]);
         out.extend_from_slice(&(det_bytes.len().min(512) as u16).to_le_bytes());
         out.extend_from_slice(&det_bytes[..det_bytes.len().min(512)]);
+        out.push(mitre_bytes.len().min(32) as u8);
+        out.extend_from_slice(&mitre_bytes[..mitre_bytes.len().min(32)]);
     }
     out
 }
@@ -216,12 +219,25 @@ fn decode_verdict_entry(id: FileIdentity, data: &[u8]) -> Option<CachedVerdictEn
         off += id_len;
         let det_len = u16::from_le_bytes(data[off..off + 2].try_into().ok()?) as usize;
         off += 2;
-        if off + det_len > data.len() {
+        if off + det_len + 1 > data.len() {
             return None;
         }
         let detail = String::from_utf8_lossy(&data[off..off + det_len]).into_owned();
         off += det_len;
-        findings.push(Finding::new(rule_id, category, f_score, detail));
+        let mitre_len = data[off] as usize;
+        off += 1;
+        if off + mitre_len > data.len() {
+            return None;
+        }
+        let mitre = if mitre_len > 0 {
+            Some(String::from_utf8_lossy(&data[off..off + mitre_len]).into_owned())
+        } else {
+            None
+        };
+        off += mitre_len;
+        let mut finding = Finding::new(rule_id, category, f_score, detail);
+        finding.mitre = mitre;
+        findings.push(finding);
     }
 
     Some(CachedVerdictEntry {
@@ -246,6 +262,10 @@ fn kind_to_u8(k: FileKind) -> u8 {
         FileKind::Script => 2,
         FileKind::Zip => 3,
         FileKind::Gzip => 4,
+        FileKind::Document => 5,
+        FileKind::Lnk => 6,
+        FileKind::Pdf => 7,
+        FileKind::Html => 8,
         FileKind::Other => 0,
     }
 }
@@ -256,6 +276,10 @@ fn kind_from_u8(v: u8) -> FileKind {
         2 => FileKind::Script,
         3 => FileKind::Zip,
         4 => FileKind::Gzip,
+        5 => FileKind::Document,
+        6 => FileKind::Lnk,
+        7 => FileKind::Pdf,
+        8 => FileKind::Html,
         _ => FileKind::Other,
     }
 }
@@ -269,6 +293,7 @@ fn cat_to_u8(c: Category) -> u8 {
         Category::ArchiveGuard => 5,
         Category::TrustCheck => 6,
         Category::Behavior => 7,
+        Category::MemoryHeuristic => 8,
     }
 }
 
@@ -281,6 +306,7 @@ fn cat_from_u8(v: u8) -> Category {
         5 => Category::ArchiveGuard,
         6 => Category::TrustCheck,
         7 => Category::Behavior,
+        8 => Category::MemoryHeuristic,
         _ => Category::Signature,
     }
 }

@@ -29,9 +29,21 @@ const CANARY_PAYLOAD: &[u8] =
       This low-entropy file detects unauthorized bulk encryption or deletion attempts.\r\n";
 
 const PROTECTED_EXTS: &[&str] = &[
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "rtf", "csv", "odt", "ods", "odp",
-    "md", "jpg", "jpeg", "png", "bmp", "gif", "webp", "mp3", "mp4", "wav", "zip", "7z", "rar",
-    "sql", "db", "sqlite", "json", "xml", "rs", "py", "c", "cpp", "h", "js", "ts", "java", "cs",
+    // Office documents, spreadsheets, presentations & notes
+    "doc", "docx", "docm", "xls", "xlsx", "xlsm", "xlr", "ppt", "pptx", "pptm", "pps", "pdf",
+    "txt", "rtf", "csv", "odt", "ods", "odp", "md", "tex", "wks", "wps", "wpd", "key",
+    // Images, vector & design assets
+    "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff", "ico", "svg", "psd", "ai", "ps",
+    // Audio & video
+    "mp3", "mp4", "wav", "ogg", "wma", "aif", "mid", "midi", "avi", "mkv", "mov", "flv", "m4v",
+    "mpg", "mpeg", "wmv", "3gp", "3g2", "vob",
+    // Archives & packages
+    "zip", "7z", "rar", "tar", "gz", "arj", "deb", "pkg",
+    // Databases & structured data
+    "sql", "db", "dbf", "mdb", "sqlite", "sav", "json", "xml", "yaml", "yml", "toml",
+    // Source code & scripts
+    "rs", "py", "c", "cpp", "h", "hpp", "js", "ts", "jsx", "tsx", "java", "cs", "go", "rb", "php",
+    "pl", "sh", "swift", "vb", "asp", "aspx", "jsp", "html", "htm", "css",
 ];
 
 const RANSOM_EXTS: &[&str] = &[

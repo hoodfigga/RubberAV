@@ -66,10 +66,14 @@ impl BehaviorAlert {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"detail\":\"{}\"}}",
+                "{{\"rule_id\":\"{}\",\"category\":\"{}\",\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
                 json_escape(&f.rule_id),
                 f.category.as_str(),
                 f.score,
+                f.mitre
+                    .as_deref()
+                    .map(|m| format!("\"{}\"", json_escape(m)))
+                    .unwrap_or_else(|| "null".to_string()),
                 json_escape(&f.detail),
             ));
         }
@@ -163,55 +167,80 @@ pub fn evaluate_process(proc_info: &ProcessInfo) -> Option<BehaviorAlert> {
 
     if OFFICE_PARENTS.contains(&parent.as_str()) && SHELL_OR_LOLBIN_CHILDREN.contains(&exe.as_str())
     {
-        findings.push(Finding::new(
-            "BEH.OFFICE_SPAWN_SHELL",
-            Category::Behavior,
-            65,
-            format!("Document/office host '{parent}' spawned shell/LOLBin '{exe}'"),
-        ));
+        findings.push(
+            Finding::new(
+                "BEH.OFFICE_SPAWN_SHELL",
+                Category::Behavior,
+                65,
+                format!("Document/office host '{parent}' spawned shell/LOLBin '{exe}'"),
+            )
+            .with_mitre("T1566.001"),
+        );
     } else if BROWSER_PARENTS.contains(&parent.as_str())
         && BROWSER_SUSPECT_CHILDREN.contains(&exe.as_str())
     {
-        findings.push(Finding::new(
-            "BEH.BROWSER_SPAWN_LOLBIN",
-            Category::Behavior,
-            55,
-            format!("Browser '{parent}' spawned script host / LOLBin '{exe}'"),
-        ));
+        findings.push(
+            Finding::new(
+                "BEH.BROWSER_SPAWN_LOLBIN",
+                Category::Behavior,
+                55,
+                format!("Browser '{parent}' spawned script host / LOLBin '{exe}'"),
+            )
+            .with_mitre("T1204.002"),
+        );
     } else if WMI_PARENTS.contains(&parent.as_str())
         && matches!(
             exe.as_str(),
             "cmd.exe" | "powershell.exe" | "pwsh.exe" | "mshta.exe" | "wscript.exe"
         )
     {
-        findings.push(Finding::new(
-            "BEH.WMI_SPAWN_SHELL",
-            Category::Behavior,
-            55,
-            format!("WMI host '{parent}' spawned '{exe}'"),
-        ));
+        findings.push(
+            Finding::new(
+                "BEH.WMI_SPAWN_SHELL",
+                Category::Behavior,
+                55,
+                format!("WMI host '{parent}' spawned '{exe}'"),
+            )
+            .with_mitre("T1047"),
+        );
     }
 
-    // 2. Command-line & LOLBin abuse rules.
+    // 2. Command-line deobfuscation (cmd.exe carets/quote-splicing) & chained LOLBin rules.
     if !cmd_lower.is_empty() {
-        evaluate_command_line(&exe, cmd, &cmd_lower, "", &mut findings);
+        let (normalized, obf_score) = normalize_cmd_obfuscation(cmd);
+        let eval_lower = normalized.to_ascii_lowercase();
+        if obf_score > 0 {
+            findings.push(
+                Finding::new(
+                    "BEH.CMDLINE_OBFUSCATION",
+                    Category::Behavior,
+                    obf_score,
+                    "Command line uses shell obfuscation (caret insertion, quote splicing, or env-var slicing)",
+                )
+                .with_mitre("T1027.010"),
+            );
+        }
+        evaluate_command_line(&exe, &normalized, &eval_lower, "", &mut findings);
 
         // Decode PowerShell/script Base64 command-line payloads and re-evaluate!
         if matches!(exe.as_str(), "powershell.exe" | "pwsh.exe" | "cmd.exe")
-            || cmd_lower.contains("-enc")
-            || cmd_lower.contains("frombase64string")
+            || eval_lower.contains("-enc")
+            || eval_lower.contains("frombase64string")
         {
-            for decoded in extract_decoded_base64(cmd) {
+            for decoded in extract_decoded_base64(&normalized) {
                 let dec_lower = decoded.to_ascii_lowercase();
                 let before = findings.len();
                 evaluate_command_line(&exe, &decoded, &dec_lower, "[decoded-b64] ", &mut findings);
                 if findings.len() > before {
-                    findings.push(Finding::new(
-                        "BEH.ENCODED_CMDLINE_PAYLOAD",
-                        Category::Behavior,
-                        25,
-                        "Malicious command concealed inside Base64-encoded command line",
-                    ));
+                    findings.push(
+                        Finding::new(
+                            "BEH.ENCODED_CMDLINE_PAYLOAD",
+                            Category::Behavior,
+                            25,
+                            "Malicious command concealed inside Base64-encoded command line",
+                        )
+                        .with_mitre("T1027"),
+                    );
                     break;
                 }
             }
@@ -355,6 +384,95 @@ pub fn evaluate_persistence_entry(entry: &PersistenceEntry) -> BehaviorAlert {
     }
 }
 
+/// Strips `cmd.exe` caret escapes (`p^o^w^e^r^s^h^e^l^l`) and quote-splicing (`c"e"r"t"u"t"i"l`),
+/// returning `(normalized_cmdline, obfuscation_score)`.
+pub fn normalize_cmd_obfuscation(cmd: &str) -> (String, u32) {
+    let caret_count = cmd.bytes().filter(|&b| b == b'^').count();
+    let env_slice = cmd.contains(":~") && cmd.contains('%');
+
+    let mut deobf = String::with_capacity(cmd.len());
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut spliced_quotes = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '^' && i + 1 < chars.len() {
+            deobf.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Detect quote-splicing inside a single word token (e.g. `c"e"r"t"u"t"i"l`).
+        if ch == '"'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_alphanumeric()
+            && chars[i + 1].is_ascii_alphanumeric()
+        {
+            spliced_quotes += 1;
+            i += 1;
+            continue;
+        }
+        deobf.push(ch);
+        i += 1;
+    }
+
+    let mut score = 0u32;
+    if caret_count >= 5 || spliced_quotes >= 3 {
+        score += 30;
+    }
+    if env_slice {
+        score += 35;
+    }
+    (deobf, score.min(55))
+}
+
+/// Tracks cumulative behavioral suspicion across parent -> child -> grandchild process lineages
+/// (inspired by `AtcRequestActionsForGroupsOfProcess`).
+#[derive(Default)]
+pub struct ProcessTreeScorer {
+    parent_by_pid: HashMap<u32, u32>,
+    score_by_root: HashMap<u32, (u32, usize)>,
+}
+
+impl ProcessTreeScorer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a process lineage edge and accumulates `local_score` onto its root ancestor.
+    /// Returns `Some((root_pid, group_score, chain_steps))` when a multi-step lineage escalates >= 70.
+    pub fn record(&mut self, pid: u32, parent_pid: u32, local_score: u32) -> Option<(u32, u32, usize)> {
+        if self.parent_by_pid.len() > 8192 {
+            self.parent_by_pid.clear();
+            self.score_by_root.clear();
+        }
+        if parent_pid > 4 && parent_pid != pid {
+            self.parent_by_pid.insert(pid, parent_pid);
+        }
+        if local_score == 0 {
+            return None;
+        }
+
+        // Walk up to 8 ancestors to find the lineage root.
+        let mut root = pid;
+        for _ in 0..8 {
+            match self.parent_by_pid.get(&root) {
+                Some(&p) if p > 4 && p != root => root = p,
+                _ => break,
+            }
+        }
+
+        let entry = self.score_by_root.entry(root).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(local_score).min(100);
+        entry.1 += 1;
+        if entry.1 >= 2 && entry.0 >= 70 {
+            Some((root, entry.0, entry.1))
+        } else {
+            None
+        }
+    }
+}
+
 fn evaluate_command_line(
     exe_lower: &str,
     _raw: &str,
@@ -368,36 +486,45 @@ fn evaluate_command_line(
         || (lower.contains("bcdedit") && lower.contains("recoveryenabled") && lower.contains("no"))
         || (lower.contains("wbadmin") && lower.contains("delete") && lower.contains("catalog"));
     if shadow_kill {
-        out.push(Finding::new(
-            "BEH.SHADOWCOPY_DESTROY",
-            Category::Behavior,
-            80,
-            format!("{prefix}Command destroys Volume Shadow Copies or disables Windows recovery"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.SHADOWCOPY_DESTROY",
+                Category::Behavior,
+                80,
+                format!("{prefix}Command destroys Volume Shadow Copies or disables Windows recovery"),
+            )
+            .with_mitre("T1490"),
+        );
     }
 
     // 2. LSASS credential dumping via comsvcs.dll MiniDump or procdump.
     let lsass_dump = (lower.contains("comsvcs") && lower.contains("minidump"))
         || (lower.contains("procdump") && lower.contains("lsass"));
     if lsass_dump {
-        out.push(Finding::new(
-            "BEH.CRED_LSASS_DUMP",
-            Category::Behavior,
-            90,
-            format!("{prefix}Command attempts LSASS credential memory dump"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.CRED_LSASS_DUMP",
+                Category::Behavior,
+                90,
+                format!("{prefix}Command attempts LSASS credential memory dump"),
+            )
+            .with_mitre("T1003.001"),
+        );
     }
 
     // 3. LOLBin download & proxy execution.
     if (exe_lower == "certutil.exe" || lower.contains("certutil"))
         && (lower.contains("-urlcache") || lower.contains("/urlcache"))
     {
-        out.push(Finding::new(
-            "BEH.LOLBIN_CERTUTIL",
-            Category::Behavior,
-            65,
-            format!("{prefix}certutil -urlcache remote payload download"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.LOLBIN_CERTUTIL",
+                Category::Behavior,
+                65,
+                format!("{prefix}certutil -urlcache remote payload download"),
+            )
+            .with_mitre("T1105"),
+        );
     }
 
     if (exe_lower == "mshta.exe" || lower.contains("mshta"))
@@ -406,47 +533,59 @@ fn evaluate_command_line(
             || lower.contains("javascript:")
             || lower.contains("vbscript:"))
     {
-        out.push(Finding::new(
-            "BEH.LOLBIN_MSHTA",
-            Category::Behavior,
-            70,
-            format!("{prefix}mshta executing remote URL or inline script"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.LOLBIN_MSHTA",
+                Category::Behavior,
+                70,
+                format!("{prefix}mshta executing remote URL or inline script"),
+            )
+            .with_mitre("T1218.005"),
+        );
     }
 
     if (exe_lower == "regsvr32.exe" || lower.contains("regsvr32"))
         && lower.contains("scrobj.dll")
         && (lower.contains("http://") || lower.contains("https://"))
     {
-        out.push(Finding::new(
-            "BEH.LOLBIN_REGSVR32",
-            Category::Behavior,
-            75,
-            format!("{prefix}regsvr32 Squiblydoo remote scriptlet execution"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.LOLBIN_REGSVR32",
+                Category::Behavior,
+                75,
+                format!("{prefix}regsvr32 Squiblydoo remote scriptlet execution"),
+            )
+            .with_mitre("T1218.010"),
+        );
     }
 
     if (exe_lower == "rundll32.exe" || lower.contains("rundll32"))
         && (lower.contains("javascript:") || lower.contains("mshtml,runhtmlapplication"))
     {
-        out.push(Finding::new(
-            "BEH.LOLBIN_RUNDLL32_JS",
-            Category::Behavior,
-            75,
-            format!("{prefix}rundll32 inline JavaScript / RunHTMLApplication execution"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.LOLBIN_RUNDLL32_JS",
+                Category::Behavior,
+                75,
+                format!("{prefix}rundll32 inline JavaScript / RunHTMLApplication execution"),
+            )
+            .with_mitre("T1218.011"),
+        );
     }
 
     if (exe_lower == "bitsadmin.exe" || lower.contains("bitsadmin"))
         && lower.contains("/transfer")
         && (lower.contains("http://") || lower.contains("https://"))
     {
-        out.push(Finding::new(
-            "BEH.LOLBIN_BITSADMIN",
-            Category::Behavior,
-            60,
-            format!("{prefix}bitsadmin /transfer remote file download"),
-        ));
+        out.push(
+            Finding::new(
+                "BEH.LOLBIN_BITSADMIN",
+                Category::Behavior,
+                60,
+                format!("{prefix}bitsadmin /transfer remote file download"),
+            )
+            .with_mitre("T1197"),
+        );
     }
 
     // 4. PowerShell download cradle.
@@ -969,11 +1108,13 @@ where
 {
     let mut stats = BehaviorStats::default();
     let mut seen_pids: HashSet<u32> = HashSet::new();
+    let mut tree = ProcessTreeScorer::new();
 
     // Capture initial baseline of running PIDs before signaling caller ready.
     if let Ok(initial) = snapshot_processes() {
         for p in initial {
             seen_pids.insert(p.pid);
+            let _ = tree.record(p.pid, p.parent_pid, 0);
             if audit_existing {
                 stats.processes_observed += 1;
                 if let Some(mut alert) = evaluate_process(&p) {
@@ -1005,6 +1146,25 @@ where
             if seen_pids.insert(p.pid) {
                 stats.processes_observed += 1;
                 if let Some(mut alert) = evaluate_process(&p) {
+                    if let Some((root_pid, group_score, steps)) =
+                        tree.record(p.pid, p.parent_pid, alert.score)
+                    {
+                        if group_score > alert.score {
+                            alert.score = group_score;
+                            alert.severity = Severity::from_score(group_score);
+                            alert.findings.push(
+                                Finding::new(
+                                    "BEH.PROCESS_TREE_ESCALATION",
+                                    Category::Behavior,
+                                    25,
+                                    format!(
+                                        "Process lineage rooted at pid={root_pid} accumulated {steps} suspicious stages (group_score={group_score})"
+                                    ),
+                                )
+                                .with_mitre("T1059"),
+                            );
+                        }
+                    }
                     if auto_terminate && alert.severity == Severity::Malicious {
                         if terminate_process(p.pid, &p.exe_name).is_ok() {
                             alert.terminated = true;
@@ -1013,6 +1173,8 @@ where
                     }
                     stats.alerts_emitted += 1;
                     on_alert(alert);
+                } else {
+                    let _ = tree.record(p.pid, p.parent_pid, 0);
                 }
             }
         }

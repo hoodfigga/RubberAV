@@ -9,16 +9,16 @@ use rubber::exclusions::parse_sha256_hex;
 use rubber::signatures::{decode_eicar_for_test, SYNTHETIC_TEST_MARKER_PARTS};
 use rubber::{
     audit_scheduled_tasks, default_protected_user_dirs, default_tasks_dir, default_watch_paths,
-    evaluate_connection, evaluate_persistence_entry, evaluate_process, generate_rule_keypair,
-    harden_directory_acl, install_service, load_rules_dir, query_service_status,
-    run_as_windows_service, sign_rules_file, snapshot_processes, snapshot_tcp_connections,
-    start_dashboard, start_dashboard_with_stores, start_etw_sensor, start_service, stop_service,
-    uninstall_service,
-    verify_or_seal_binary_integrity, verify_rules_file, BackupVault, BehaviorConfig,
-    BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus, LoadedRulePack,
-    PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard, RealtimeShield,
-    ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus, WatchConfig,
-    DEFAULT_RETENTION_SECS,
+    evaluate_connection, evaluate_domain, evaluate_persistence_entry, evaluate_process,
+    generate_rule_keypair, harden_directory_acl, install_service, load_rules_dir,
+    query_service_status, run_as_windows_service, scan_process_memory, sign_rules_file,
+    snapshot_dns_cache, snapshot_processes, snapshot_tcp_connections, start_dashboard,
+    start_dashboard_with_stores, start_etw_sensor, start_service, stop_service, test_rules_dir,
+    uninstall_service, verify_or_seal_binary_integrity, verify_rules_file, BackupVault,
+    BehaviorConfig, BehaviorMonitor, EventHub, ExclusionStore, HashFeedDb, IntegrityStatus,
+    LoadedRulePack, PersistenceEntry, QuarantineVault, RansomwareConfig, RansomwareGuard,
+    RealtimeShield, ScanCache, ScanConfig, ScanEngine, Severity, ShieldEvent, TrustStatus,
+    WatchConfig, DEFAULT_RETENTION_SECS,
 };
 
 static CTRL_C_PRESSED: AtomicBool = AtomicBool::new(false);
@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         "watch" => run_watch(&args[1..]),
         "monitor" => run_monitor(&args[1..]),
         "ps" => run_ps_audit(&args[1..]),
+        "memscan" => run_memscan(&args[1..]),
         "net" => run_net_audit(&args[1..]),
         "tasks" => run_tasks_audit(&args[1..]),
         "rules" => run_rules(&args[1..]),
@@ -56,16 +57,17 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Rubber v1.1.0 (Open-source user-mode Windows antivirus)\n\
+        "Rubber v1.2.0 (Open-source user-mode Windows antivirus)\n\
          Usage:\n  \
            rubber protect [watch_dirs...] [--ransom-dir <dir>] [--quarantine] [--freeze]\n                     [--no-rollback] [--terminate] [--rules <dir>] [--pubkey <file>] [--ui [port]] [--json]\n  \
            rubber scan <path> [--quarantine] [--rules <dir>] [--pubkey <file>] [--json] [--all]\n                     [--threads N] [--max-depth N] [--no-archives] [--cache <path> | --no-cache]\n                     [--no-verify] [--vault <dir>] [--exclusions <path>]\n  \
            rubber watch [dir1 dir2 ...] [--quarantine] [--debounce-ms N] [--no-recursive] [--json] [--all]\n  \
            rubber monitor [--interval-ms N] [--terminate] [--audit-existing] [--no-registry] [--json]\n  \
            rubber ps [--json] [--all]\n  \
+           rubber memscan [--pid <pid>] [--include-jit] [--rules <dir>] [--json]\n  \
            rubber net [--json] [--all] [--rules <dir>]\n  \
            rubber tasks [--dir <path>] [--json]\n  \
-           rubber rules <list | keygen <dir> | sign <file> --key <priv> | verify <file> --pubkey <pub> | import-csv <file> [--source <name>]>\n  \
+           rubber rules <list | test [dir] [--pubkey <pub>] | keygen <dir> | sign <file> --key <priv> | verify <file> --pubkey <pub> | import-csv <file> [--source <name>]>\n  \
            rubber service <status | install | uninstall | start | stop | run>\n  \
            rubber recover <list | rollback [dir]> [--backup-dir <dir>]\n  \
            rubber quarantine <list | restore <id> [--to <path>] [--no-exclude] | delete <id> | purge [--days N]>\n  \
@@ -211,10 +213,13 @@ fn run_rules(args: &[String]) -> ExitCode {
                         println!("  - {}", f.display());
                     }
                     println!(
-                        "Active rules         : {} byte patterns, {} inline hashes, {} IP rules",
+                        "Active rules         : {} byte patterns, {} inline hashes, {} IP, {} domain, {} imphash, {} blocked certs",
                         engine.signatures.pattern_count(),
                         engine.signatures.inline_hash_count(),
-                        pack.ip_rules.len()
+                        pack.ip_rules.len(),
+                        pack.domain_rules.len(),
+                        pack.imphash_rules.len(),
+                        pack.blocked_cert_rules.len()
                     );
                     println!(
                         "External hash feed   : {} SHA-256 hashes (gen={})",
@@ -228,6 +233,40 @@ fn run_rules(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("Failed loading rules: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "test" => {
+            let target_dir = positional
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or(rules_dir);
+            match test_rules_dir(&target_dir, pubkey_path.as_deref()) {
+                Ok(rep) => {
+                    println!(
+                        "Rule Staging Smoke Test ({}): {}",
+                        target_dir.display(),
+                        if rep.passed { "PASS" } else { "FAIL" }
+                    );
+                    println!(
+                        "  files={} | rules={} | clean_fps={} | synthetic_detected={}",
+                        rep.files_checked,
+                        rep.total_rules,
+                        rep.clean_corpus_fps,
+                        rep.synthetic_detected
+                    );
+                    for w in &rep.warnings {
+                        println!("  [WARN] {w}");
+                    }
+                    if rep.passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Rule staging test FAILED: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -519,12 +558,140 @@ fn run_net_audit(args: &[String]) -> ExitCode {
         }
     }
 
+    let dns_entries = snapshot_dns_cache();
+    let mut dns_alerts = 0usize;
+    let mut seen_domains = std::collections::HashSet::new();
+    for entry in &dns_entries {
+        let key = entry.domain.to_ascii_lowercase();
+        if !seen_domains.insert(key) {
+            continue;
+        }
+        if let Some(alert) = evaluate_domain(&entry.domain, &pack.domain_rules) {
+            dns_alerts += 1;
+            if alert.severity == Severity::Malicious {
+                malicious += 1;
+            }
+            if json_mode {
+                println!("{}", alert.to_json());
+            } else {
+                println!(
+                    "[DNS {:<10}] score={:>3}/100 {}",
+                    alert.severity.as_str(),
+                    alert.score,
+                    alert.domain
+                );
+                for f in &alert.findings {
+                    println!("    +{} [{}] {}", f.score, f.rule_id, f.detail);
+                }
+            }
+        }
+    }
+
     if !json_mode {
         println!(
-            "\nNetwork audit finished in {:.1} ms | Active TCP rows: {} | Alerts: {} (Malicious: {})",
+            "\nNetwork audit finished in {:.1} ms | Active TCP rows: {} (Alerts: {}) | Cached DNS domains: {} (Alerts: {}) | Malicious: {}",
             started.elapsed().as_secs_f64() * 1000.0,
             conns.len(),
             alerts,
+            seen_domains.len(),
+            dns_alerts,
+            malicious
+        );
+    }
+
+    if malicious > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_memscan(args: &[String]) -> ExitCode {
+    let mut target_pid: Option<u32> = None;
+    let mut include_jit = false;
+    let mut json_mode = false;
+    let mut rules_dir = default_rules_dir();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid" => {
+                i += 1;
+                if let Some(p) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    target_pid = Some(p);
+                } else {
+                    eprintln!("--pid expects a numeric process ID");
+                    return ExitCode::from(2);
+                }
+            }
+            "--include-jit" => include_jit = true,
+            "--json" => json_mode = true,
+            "--rules" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    rules_dir = PathBuf::from(p);
+                }
+            }
+            other => {
+                eprintln!("Unknown flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let started = Instant::now();
+    let (engine, _, _) =
+        build_engine_with_rules(&rules_dir, None, &default_feed_db_path())
+            .unwrap_or_else(|_| (ScanEngine::new(), LoadedRulePack::default(), None));
+
+    let report = match scan_process_memory(target_pid, include_jit, &engine.signatures) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Memory scan failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut malicious = 0usize;
+    for alert in &report.alerts {
+        if alert.severity == Severity::Malicious {
+            malicious += 1;
+        }
+        if json_mode {
+            println!("{}", alert.to_json());
+        } else {
+            println!(
+                "[MEM {:<10}] score={:>3}/100 {} (pid={}, exec_regions={})",
+                alert.severity.as_str(),
+                alert.score,
+                alert.exe_name,
+                alert.pid,
+                alert.regions_scanned
+            );
+            for f in &alert.findings {
+                println!(
+                    "    +{} [{}]{} {}",
+                    f.score,
+                    f.rule_id,
+                    f.mitre
+                        .as_deref()
+                        .map(|m| format!(" ({m})"))
+                        .unwrap_or_default(),
+                    f.detail
+                );
+            }
+        }
+    }
+
+    if !json_mode {
+        println!(
+            "\nMemory scan finished in {:.1} ms | Processes scanned: {} (skipped: {}) | Private exec regions: {} | Alerts: {} (Malicious: {})",
+            started.elapsed().as_secs_f64() * 1000.0,
+            report.processes_scanned,
+            report.processes_skipped,
+            report.regions_inspected,
+            report.alerts.len(),
             malicious
         );
     }

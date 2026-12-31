@@ -2,9 +2,11 @@ pub mod archive;
 pub mod behavior;
 pub mod cache;
 pub mod dashboard;
+pub mod doc;
 pub mod etw;
 pub mod exclusions;
 pub mod hardening;
+pub mod memscan;
 pub mod network;
 pub mod pe;
 pub mod quarantine;
@@ -19,14 +21,18 @@ pub mod verdict;
 pub mod watcher;
 
 pub use behavior::{
-    evaluate_persistence_entry, evaluate_process, snapshot_processes, BehaviorAlert,
-    BehaviorConfig, BehaviorMonitor, BehaviorMonitorHandle, BehaviorStats, PersistenceEntry,
-    ProcessInfo,
+    evaluate_persistence_entry, evaluate_process, normalize_cmd_obfuscation, snapshot_processes,
+    BehaviorAlert, BehaviorConfig, BehaviorMonitor, BehaviorMonitorHandle, BehaviorStats,
+    PersistenceEntry, ProcessInfo, ProcessTreeScorer,
 };
 pub use cache::{ScanCache, RULES_VERSION};
 pub use dashboard::{start_dashboard, start_dashboard_with_stores, DashboardHandle, EventHub};
+pub use doc::{
+    analyze_html_smuggling, analyze_lnk, analyze_ooxml_bytes, analyze_pdf, looks_like_lnk,
+    looks_like_pdf,
+};
 pub use etw::{
-    audit_scheduled_tasks, default_tasks_dir, evaluate_powershell_scriptblock,
+    audit_scheduled_tasks, default_tasks_dir, evaluate_etw_event, evaluate_powershell_scriptblock,
     parse_scheduled_task_xml, start_etw_sensor, EtwSensorHandle, ScheduledTaskAudit,
 };
 pub use exclusions::{ExclusionList, ExclusionSnapshot, ExclusionStore};
@@ -34,8 +40,12 @@ pub use hardening::{
     dpapi_protect, dpapi_unprotect, harden_directory_acl, verify_or_seal_binary_integrity,
     IntegrityStatus,
 };
+pub use memscan::{
+    evaluate_private_exec_region, scan_process_memory, MemoryAlert, MemoryScanReport,
+};
 pub use network::{
-    evaluate_connection, is_external_ipv4, snapshot_tcp_connections, NetworkAlert, TcpConnection,
+    evaluate_connection, evaluate_domain, is_external_ipv4, snapshot_dns_cache,
+    snapshot_tcp_connections, DnsCacheEntry, DomainAlert, NetworkAlert, TcpConnection,
     SYNTHETIC_TEST_C2_IP,
 };
 pub use quarantine::{QuarantineRecord, QuarantineVault, DEFAULT_RETENTION_SECS};
@@ -44,15 +54,19 @@ pub use ransomware::{
     RansomwareConfig, RansomwareGuard, RansomwareGuardHandle, RansomwareStats,
 };
 pub use rules::{
-    generate_rule_keypair, load_rules_dir, parse_rules_text, sign_rules_file, verify_rules_file,
-    ExternalIpRule, HashFeedDb, LoadedRulePack,
+    generate_rule_keypair, load_rules_dir, parse_rules_text, sign_rules_file, test_rules_dir,
+    verify_rules_file, ExternalBlockedCertRule, ExternalDomainRule, ExternalImphashRule,
+    ExternalIpRule, HashFeedDb, LoadedRulePack, RuleTestReport,
 };
 pub use scanner::{ScanConfig, ScanEngine};
 pub use service::{
     install_service, query_service_status, run_as_windows_service, start_service, stop_service,
     uninstall_service, ServiceStateInfo, SERVICE_NAME,
 };
-pub use trust::{FileIdentity, TrustStatus};
+pub use trust::{
+    enumerate_alternate_streams, extract_embedded_cert_sha256s, parse_zone_identifier, read_motw,
+    FileIdentity, MotwInfo, TrustStatus,
+};
 pub use verdict::{Category, FileKind, Finding, Severity, Verdict};
 pub use watcher::{
     default_watch_paths, RealtimeShield, ShieldEvent, ShieldHandle, ShieldStats, WatchConfig,
