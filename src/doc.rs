@@ -37,7 +37,7 @@ pub fn is_html_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Inspects `.lnk`, PDF, and HTML/HTA smuggling files. Returns the detected `FileKind` if matched.
+/// Inspects `.lnk`, `.url`, PDF, and HTML/HTA/SVG smuggling files. Returns the detected `FileKind` if matched.
 pub fn analyze_non_archive_document(
     path: &Path,
     data: &[u8],
@@ -45,6 +45,10 @@ pub fn analyze_non_archive_document(
 ) -> Option<FileKind> {
     if looks_like_lnk(data) {
         analyze_lnk(data, out);
+        return Some(FileKind::Lnk);
+    }
+    if looks_like_url_shortcut(path, data) {
+        analyze_url_shortcut(data, out);
         return Some(FileKind::Lnk);
     }
     if looks_like_pdf(data) {
@@ -56,6 +60,86 @@ pub fn analyze_non_archive_document(
         return Some(FileKind::Html);
     }
     None
+}
+
+fn looks_like_url_shortcut(path: &Path, data: &[u8]) -> bool {
+    if ext_lower(path).is_some_and(|e| e == "url") {
+        return true;
+    }
+    let head = String::from_utf8_lossy(&data[..data.len().min(64)]);
+    head.trim_start().to_ascii_lowercase().starts_with("[internetshortcut]")
+}
+
+/// Inspects Windows `.url` Internet Shortcuts for remote SMB/UNC execution, zero-click NTLMv2
+/// `IconFile=\\...` leaks, and dangerous URI scheme smuggling (`ms-msdt:`, `search-ms:`, etc.).
+pub fn analyze_url_shortcut(data: &[u8], out: &mut Vec<Finding>) {
+    let text = String::from_utf8_lossy(&data[..data.len().min(64 * 1024)]);
+    let mut flagged_remote = false;
+    let mut flagged_ntlm = false;
+    let mut flagged_scheme = false;
+
+    for raw_line in text.lines() {
+        let Some((k, v)) = raw_line.split_once('=') else { continue };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let v_low = val.to_ascii_lowercase();
+
+        if key == "url" {
+            let dangerous_scheme = [
+                "ms-msdt:", "search-ms:", "ms-officecmd:", "mhtml:", "javascript:", "vbscript:",
+            ]
+            .iter()
+            .any(|s| v_low.starts_with(s));
+            if dangerous_scheme && !flagged_scheme {
+                flagged_scheme = true;
+                out.push(
+                    Finding::new(
+                        "DOC.URL_DANGEROUS_SCHEME",
+                        Category::ScriptHeuristic,
+                        75,
+                        format!("Internet Shortcut (.url) invokes high-risk URI handler '{val}'"),
+                    )
+                    .with_mitre("T1204.002"),
+                );
+            }
+            let is_remote_file = v_low.starts_with("\\\\")
+                || (v_low.starts_with("file://")
+                    && !v_low.starts_with("file:///")
+                    && !v_low.starts_with("file://localhost/"));
+            let has_exec_ext = [
+                ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".scr", ".msi", ".lnk",
+            ]
+            .iter()
+            .any(|e| v_low.contains(e));
+            if (is_remote_file || (v_low.starts_with("file:") && has_exec_ext)) && !flagged_remote {
+                flagged_remote = true;
+                out.push(
+                    Finding::new(
+                        "DOC.URL_REMOTE_EXEC",
+                        Category::ScriptHeuristic,
+                        75,
+                        format!("Internet Shortcut (.url) launches remote SMB/file executable '{val}'"),
+                    )
+                    .with_mitre("T1204.002"),
+                );
+            }
+        } else if (key == "iconfile" || key == "workingdirectory")
+            && (v_low.starts_with("\\\\") || v_low.starts_with("file://"))
+            && !v_low.starts_with("file:///")
+            && !flagged_ntlm
+        {
+            flagged_ntlm = true;
+            out.push(
+                Finding::new(
+                    "DOC.URL_NTLM_LEAK",
+                    Category::ScriptHeuristic,
+                    70,
+                    format!("Internet Shortcut (.url) references remote UNC '{key}={val}' (NTLMv2 credential leak / remote payload)"),
+                )
+                .with_mitre("T1187"),
+            );
+        }
+    }
 }
 
 /// Parses a binary Windows `.lnk` (MS-SHLLINK) shortcut and flags weaponized phishing lures.
@@ -425,4 +509,24 @@ fn ext_lower(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn url_shortcut_flags_smb_ntlm_and_schemes_without_fp_on_bookmarks() {
+        let mut bad = Vec::new();
+        analyze_url_shortcut(
+            b"[InternetShortcut]\r\nURL=file://198.51.100.9/share/a.exe\r\nIconFile=\\\\198.51.100.9\\share\\i.ico\r\n",
+            &mut bad,
+        );
+        assert!(bad.iter().any(|f| f.rule_id == "DOC.URL_REMOTE_EXEC"));
+        assert!(bad.iter().any(|f| f.rule_id == "DOC.URL_NTLM_LEAK"));
+
+        let mut clean = Vec::new();
+        analyze_url_shortcut(b"[InternetShortcut]\r\nURL=https://github.com/hoodfigga/RubberAV\r\n", &mut clean);
+        assert!(clean.is_empty(), "benign https bookmark must not alert: {clean:?}");
+    }
 }

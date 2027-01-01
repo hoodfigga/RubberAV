@@ -666,8 +666,10 @@ where
 
     let mut entropy_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut rename_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
+    let mut delete_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut suspected_ransom_files: HashSet<PathBuf> = HashSet::new();
     let mut last_rollback = Instant::now() - Duration::from_secs(60);
+    let mut last_rollback_dirs: HashSet<String> = HashSet::new();
     let mut followup_rollback_at: Option<Instant> = None;
     let mut recently_restored: HashMap<String, Instant> = HashMap::new();
 
@@ -692,6 +694,10 @@ where
             while q.front().is_some_and(|(t, _)| now.duration_since(*t) > cfg.burst_window) {
                 q.pop_front();
             }
+        }
+        let delete_window = cfg.burst_window.min(Duration::from_secs(4));
+        while delete_hits.front().is_some_and(|(t, _)| now.duration_since(*t) > delete_window) {
+            delete_hits.pop_front();
         }
         recently_restored.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(2));
 
@@ -769,43 +775,81 @@ where
             rename_hits.push_back((now, new_p.clone()));
         }
 
-        // 3. High-Entropy Overwrite, Magic-Byte Corruption (even low-entropy XOR!), & Text Corruption Check.
-        if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_))
-            && let Some(baseline) = index.get(&norm)
-            && let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
-            && !bytes.is_empty()
-        {
-            let new_ent = shannon_entropy(&bytes);
-            let entropy_spike = baseline.baseline_entropy < 6.2
-                && new_ent >= 7.2
-                && (new_ent - baseline.baseline_entropy) >= 1.5;
-            // Catches in-place encryption of structured docs (.docx/.pdf/.png/.jpg) at ANY entropy (incl. XOR/Base64).
-            let magic_corrupted = has_corrupted_structured_magic(&path, &bytes);
-            let text_corrupted = baseline.baseline_entropy < 6.0 && has_corrupted_text_payload(&path, &bytes);
-            if entropy_spike || magic_corrupted || text_corrupted {
-                // During a 15s post-incident grace window right after a confirmed ransomware rollback,
-                // immediately restore any additional file encrypted by a still-running slow encryptor.
-                if cfg.auto_rollback && now.duration_since(last_rollback) < Duration::from_secs(15) {
-                    if let Ok(true) = vault.restore_entry(baseline) {
-                        recently_restored.insert(norm.clone(), Instant::now());
-                        stats.files_restored += 1;
+        // 2b. Rapid Mass-Deletion Wiper Detection (tracks deletion of known backed-up documents).
+        if matches!(ev, FsRawEvent::Removed(_)) && index.contains_key(&norm) {
+            delete_hits.push_back((now, path.clone()));
+        }
+
+        // 3. High-Entropy Overwrite, Magic-Byte Corruption (even low-entropy XOR!), & Text Corruption Check,
+        //    plus live backup enrollment of newly created clean user documents while the guard is running.
+        if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_)) {
+            if let Some(baseline) = index.get(&norm) {
+                if let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
+                    && !bytes.is_empty()
+                {
+                    let new_ent = shannon_entropy(&bytes);
+                    let entropy_spike = baseline.baseline_entropy < 6.2
+                        && new_ent >= 7.2
+                        && (new_ent - baseline.baseline_entropy) >= 1.5;
+                    // Catches in-place encryption of structured docs (.docx/.pdf/.png/.jpg) at ANY entropy.
+                    let magic_corrupted = has_corrupted_structured_magic(&path, &bytes);
+                    let text_corrupted = baseline.baseline_entropy < 6.0 && has_corrupted_text_payload(&path, &bytes);
+                    if entropy_spike || magic_corrupted || text_corrupted {
+                        let parent_norm = path
+                            .parent()
+                            .map(|p| normalize_path_str(&p.to_string_lossy()))
+                            .unwrap_or_default();
+                        // During a 15s post-incident grace window scoped to the affected folder(s),
+                        // immediately restore additional files encrypted by a still-running slow encryptor.
+                        if cfg.auto_rollback
+                            && now.duration_since(last_rollback) < Duration::from_secs(15)
+                            && last_rollback_dirs.contains(&parent_norm)
+                        {
+                            if let Ok(true) = vault.restore_entry(baseline) {
+                                recently_restored.insert(norm.clone(), Instant::now());
+                                stats.files_restored += 1;
+                            }
+                        } else {
+                            entropy_hits.push_back((now, path.clone()));
+                        }
+                    } else if new_ent < 6.5
+                        && entropy_hits.is_empty()
+                        && rename_hits.is_empty()
+                        && delete_hits.is_empty()
+                        && (now_epoch_secs().saturating_sub(baseline.backed_up_at) >= 30
+                            || (now_epoch_secs().saturating_sub(baseline.backed_up_at) <= 2
+                                && (bytes.len() as u64) > baseline.file_size))
+                        && let Ok(Some(updated)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
+                    {
+                        index.insert(norm, updated);
                     }
-                } else {
-                    entropy_hits.push_back((now, path.clone()));
                 }
-            } else if new_ent < 6.5
+            } else if is_protected_document(&path)
+                && !is_canary_path(&path)
+                && !is_ransomware_extension(&path)
                 && entropy_hits.is_empty()
                 && rename_hits.is_empty()
-                && now_epoch_secs().saturating_sub(baseline.backed_up_at) >= 30
-                && let Ok(Some(updated)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
+                && delete_hits.is_empty()
+                && let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
+                && !bytes.is_empty()
+                && !has_corrupted_structured_magic(&path, &bytes)
+                && !has_corrupted_text_payload(&path, &bytes)
+                && (shannon_entropy(&bytes) < 7.2
+                    || matches!(
+                        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+                        Some("docx" | "xlsx" | "pptx" | "pdf" | "png" | "jpg" | "jpeg" | "zip" | "odt" | "ods" | "odp")
+                    ))
+                && let Ok(Some(new_entry)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
             {
-                index.insert(norm, updated);
+                stats.files_backed_up += 1;
+                index.insert(norm, new_entry);
             }
         }
 
         // 4. Evaluate Burst Thresholds.
         let unique_entropy: HashSet<&PathBuf> = entropy_hits.iter().map(|(_, p)| p).collect();
         let unique_renames: HashSet<&PathBuf> = rename_hits.iter().map(|(_, p)| p).collect();
+        let unique_deletes: HashSet<&PathBuf> = delete_hits.iter().map(|(_, p)| p).collect();
 
         let burst_hit = if unique_entropy.len() >= cfg.burst_threshold
             && now.duration_since(last_rollback) >= Duration::from_secs(1)
@@ -815,7 +859,7 @@ where
             Some((
                 "RANSOM.ENTROPY_BURST",
                 format!(
-                    "{} protected documents rapidly overwritten with high-entropy (encrypted) data within {}s",
+                    "{} protected documents rapidly overwritten with encrypted/corrupted data within {}s",
                     affected.len(),
                     cfg.burst_window.as_secs()
                 ),
@@ -835,6 +879,20 @@ where
                 ),
                 affected,
             ))
+        } else if unique_deletes.len() >= cfg.burst_threshold
+            && now.duration_since(last_rollback) >= Duration::from_secs(1)
+        {
+            let affected: Vec<PathBuf> = unique_deletes.into_iter().cloned().collect();
+            delete_hits.clear();
+            Some((
+                "RANSOM.MASS_DELETE_WIPER",
+                format!(
+                    "{} protected documents rapidly deleted within {}s (wiper behavior)",
+                    affected.len(),
+                    delete_window.as_secs()
+                ),
+                affected,
+            ))
         } else {
             None
         };
@@ -848,6 +906,10 @@ where
             };
             suspected_ransom_files.clear();
             last_rollback = Instant::now();
+            last_rollback_dirs = affected
+                .iter()
+                .filter_map(|p| p.parent().map(|d| normalize_path_str(&d.to_string_lossy())))
+                .collect();
             if cfg.auto_rollback {
                 followup_rollback_at = Some(Instant::now() + Duration::from_millis(600));
             }

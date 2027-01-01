@@ -121,6 +121,21 @@ pub fn evaluate_private_exec_region(
         );
     }
 
+    // 1b. Position-independent shellcode API-resolution / direct-syscall primitives in unbacked exec memory.
+    if let Some(kind) = detect_shellcode_primitive(buf) {
+        out.push(
+            Finding::new(
+                "MEM.UNBACKED_SHELLCODE_STUB",
+                Category::MemoryHeuristic,
+                80,
+                format!(
+                    "Unbacked executable region at 0x{base_addr:x} ({protect_label}) contains position-independent shellcode primitive ({kind})"
+                ),
+            )
+            .with_mitre("T1055"),
+        );
+    }
+
     // 2. Signature match inside unbacked executable memory.
     let before = out.len();
     signatures.scan_bytes(buf, out);
@@ -677,6 +692,48 @@ fn has_stomped_pe_header(buf: &[u8]) -> bool {
     false
 }
 
+/// Detects universal position-independent Windows shellcode opcodes inside unbacked exec memory:
+/// x64 PEB walk (`gs:[0x60]`), x86 PEB walk (`fs:[0x30]`), and direct x64 syscall stubs.
+fn detect_shellcode_primitive(buf: &[u8]) -> Option<&'static str> {
+    let scan = &buf[..buf.len().min(64 * 1024)];
+    for i in 0..scan.len() {
+        let rem = &scan[i..];
+        // x64: `mov <reg>, gs:[0x60]` -> `65 48 8B <modrm: 04|0C|14|1C|24|2C|34|3C> 25 60 00 00 00`
+        if rem.len() >= 9
+            && rem[0] == 0x65
+            && (rem[1] == 0x48 || rem[1] == 0x4C)
+            && rem[2] == 0x8B
+            && (rem[3] & 0xC7) == 0x04
+            && rem[4] == 0x25
+            && rem[5..9] == [0x60, 0x00, 0x00, 0x00]
+        {
+            return Some("x64 PEB walk gs:[0x60]");
+        }
+        // x64 register-relative: `mov <reg>, gs:[<reg>+0x60]` -> `65 48 8B <mod=01> 60`
+        if rem.len() >= 5
+            && rem[0] == 0x65
+            && (rem[1] == 0x48 || rem[1] == 0x4C)
+            && rem[2] == 0x8B
+            && (rem[3] & 0xC0) == 0x40
+            && rem[4] == 0x60
+        {
+            return Some("x64 PEB walk gs:[reg+0x60]");
+        }
+        // x86: `mov eax, fs:[0x30]` -> `64 A1 30 00 00 00`
+        if rem.len() >= 6 && rem[..6] == [0x64, 0xA1, 0x30, 0x00, 0x00, 0x00] {
+            return Some("x86 PEB walk fs:[0x30]");
+        }
+        // Direct x64 syscall stub (`mov r10, rcx; mov eax, ssn; syscall`): `4C 8B D1 B8 ?? ?? 00 00 0F 05`
+        if rem.len() >= 10
+            && rem[0..4] == [0x4C, 0x8B, 0xD1, 0xB8]
+            && rem[6..10] == [0x00, 0x00, 0x0F, 0x05]
+        {
+            return Some("x64 direct syscall stub");
+        }
+    }
+    None
+}
+
 #[cfg(not(windows))]
 fn scan_single_process(
     _pid: u32,
@@ -703,5 +760,10 @@ mod mem_tests {
         let mut findings = Vec::new();
         evaluate_private_exec_region(0x1000_0000, "RWX", &buf, &SignatureDb::built_in(), &mut findings);
         assert!(findings.iter().any(|f| f.rule_id == "MEM.STOMPED_PE_INJECTION"));
+
+        let sc = [0x65u8, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, 0xC3];
+        let mut f2 = Vec::new();
+        evaluate_private_exec_region(0x2000_0000, "RWX", &sc, &SignatureDb::built_in(), &mut f2);
+        assert!(f2.iter().any(|f| f.rule_id == "MEM.UNBACKED_SHELLCODE_STUB"));
     }
 }

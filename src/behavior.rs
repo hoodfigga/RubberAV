@@ -491,11 +491,19 @@ fn evaluate_command_line(
         push("BEH.SHADOWCOPY_DESTROY", 80, "Command destroys Volume Shadow Copies or disables Windows recovery", Some("T1490"));
     }
 
-    // 2. LSASS credential dumping via comsvcs.dll MiniDump or procdump.
+    // 2. LSASS / SAM / NTDS credential dumping via comsvcs.dll, procdump, reg save, or ntdsutil.
     if (lower.contains("comsvcs") && lower.contains("minidump"))
         || (lower.contains("procdump") && lower.contains("lsass"))
     {
         push("BEH.CRED_LSASS_DUMP", 90, "Command attempts LSASS credential memory dump", Some("T1003.001"));
+    }
+    if ((exe_lower == "reg.exe" || lower.contains("reg ") || lower.contains("reg.exe"))
+        && lower.contains(" save ")
+        && ["\\sam", "\\security", "\\system"].iter().any(|h| lower.contains(h)))
+        || (lower.contains("ntdsutil") && (lower.contains("ifm") || lower.contains("create full")))
+        || (lower.contains("esentutl") && lower.contains("ntds.dit"))
+    {
+        push("BEH.CRED_HIVE_DUMP", 85, "Command dumps SAM/SECURITY/SYSTEM/NTDS credential hive", Some("T1003.002"));
     }
 
     // 3. LOLBin download & proxy execution.
@@ -527,14 +535,37 @@ fn evaluate_command_line(
         push("BEH.LOLBIN_BITSADMIN", 60, "bitsadmin /transfer remote file download", Some("T1197"));
     }
 
-    // 4. PowerShell download cradle (includes ClickFix `irm https://... | iex`).
-    let has_ps_exec = ["iex", "invoke-expression", "start-process"].iter().any(|k| lower.contains(k));
+    // 4. PowerShell download cradle (includes ClickFix `irm`/`iwr https://... | iex`).
+    let has_ps_exec = ["iex", "invoke-expression", "start-process", "saps"].iter().any(|k| lower.contains(k));
     let has_ps_dl = ["downloadstring", "downloadfile", "net.webclient", "invoke-webrequest", "invoke-restmethod"]
         .iter()
         .any(|k| lower.contains(k))
-        || (lower.contains("irm ") && (lower.contains("http://") || lower.contains("https://")));
+        || ((lower.contains("irm ") || lower.contains("iwr "))
+            && (lower.contains("http://") || lower.contains("https://")));
     if has_ps_exec && has_ps_dl {
         push("BEH.PS_DOWNLOAD_CRADLE", 65, "PowerShell download-and-execute cradle in command line", Some("T1059.001"));
+    }
+
+    // 4b. Native curl.exe downloading executable/script into drop zone or chaining execution.
+    if (exe_lower == "curl.exe" || lower.contains("curl.exe") || lower.contains("curl "))
+        && (lower.contains("http://") || lower.contains("https://"))
+    {
+        let chained_exec = lower.contains("&&")
+            || lower.contains(" | ")
+            || lower.contains("|cmd")
+            || lower.contains("|powershell")
+            || lower.contains("|iex");
+        let drops_exec = [
+            ".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".hta", ".scr", ".msi",
+        ]
+        .iter()
+        .any(|e| lower.contains(e))
+            && ["\\temp\\", "\\users\\public\\", "\\appdata\\", "\\downloads\\"]
+                .iter()
+                .any(|z| lower.contains(z));
+        if chained_exec || drops_exec {
+            push("BEH.LOLBIN_CURL_STAGE", 70, "curl.exe staging executable/script into drop zone or chaining execution", Some("T1105"));
+        }
     }
 
     // 5. Security / Defender / RubberAV tampering & event-log clearing.
@@ -550,7 +581,23 @@ fn evaluate_command_line(
         push("BEH.AV_TAMPER_CMD", 75, "Command attempts to disable AV protection, clear event logs, or bypass AMSI", Some("T1562.001"));
     }
 
-    // 6. High-risk scheduled task, remote MSI, curl-to-shell, and forfiles proxy LOLBins.
+    // 5b. Windows Firewall disabling or allow-rule for drop-zone/shell binary (`netsh advfirewall`).
+    if (exe_lower == "netsh.exe" || lower.contains("netsh")) && lower.contains("advfirewall") {
+        let disables_fw = lower.contains("state off");
+        let risky_allow = lower.contains("add rule")
+            && lower.contains("action=allow")
+            && [
+                "\\users\\public\\", "\\temp\\", "\\tmp\\", "\\downloads\\", "\\appdata\\",
+                "powershell", "cmd.exe", "nc.exe", "ncat",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+        if disables_fw || risky_allow {
+            push("BEH.FIREWALL_TAMPER", 70, "netsh advfirewall disables firewall or allows drop-zone/shell executable", Some("T1562.004"));
+        }
+    }
+
+    // 6. High-risk scheduled task, remote MSI, proxy LOLBins, reg/sc persistence CLI.
     if (exe_lower == "schtasks.exe" || lower.contains("schtasks"))
         && (lower.contains("/create") || lower.contains("-create"))
         && [
@@ -601,14 +648,23 @@ fn evaluate_command_line(
         push("BEH.SC_CREATE_PERSIST", 75, "sc.exe registers/modifies service with script host or drop-zone binPath", Some("T1543.003"));
     }
 
-    // 7. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
-    let stealth_flags = [
-        "-enc", "-encodedcommand", " -ec ", " -en ", " -e ",
-        "-w hidden", "-windowstyle hidden", "-ep bypass", "-executionpolicy bypass", "-nop", "-noprofile",
-    ]
-    .iter()
-    .filter(|f| lower.contains(**f))
-    .count();
+    if (exe_lower == "pcalua.exe" || lower.contains("pcalua"))
+        && lower.contains(" -a")
+        && ["cmd", "powershell", "mshta", "wscript", "\\temp\\", "\\users\\public\\"]
+            .iter()
+            .any(|k| lower.contains(k))
+    {
+        push("BEH.LOLBIN_PROXY_EXEC", 65, "pcalua.exe Program Compatibility Assistant indirect command proxy", Some("T1202"));
+    }
+    if (exe_lower == "certreq.exe" || lower.contains("certreq"))
+        && lower.contains("-post")
+        && (lower.contains("http://") || lower.contains("https://"))
+    {
+        push("BEH.LOLBIN_PROXY_EXEC", 65, "certreq -Post HTTP exfiltration/staging LOLBin", Some("T1105"));
+    }
+
+    // 7. Stacked PowerShell stealth / bypass flags (unified token-based prefix parser).
+    let (stealth_flags, _) = crate::script::count_ps_stealth_flags(lower);
     if stealth_flags >= 3 {
         out.push(Finding::new(
             "BEH.PS_STEALTH_FLAGS",
@@ -1073,7 +1129,8 @@ impl BehaviorMonitor {
                 "Environment".to_string(),
                 Some("UserInitMprLogonScript"),
             ));
-            for sid in loaded_user_sid_hives() {
+            let initial_sids = loaded_user_sid_hives();
+            for sid in &initial_sids {
                 for &subkey in HKCU_RUN_KEYS {
                     let full_sub = format!("{sid}\\{subkey}");
                     targets.push((HKEY_USERS as usize, format!("HKU\\{full_sub}"), full_sub, None));
@@ -1097,6 +1154,46 @@ impl BehaviorMonitor {
                     })
                     .map_err(|e| format!("Failed to spawn registry monitor: {e}"))?;
                 reg_threads.push(handle);
+            }
+
+            // Watch HKCU + all loaded HKU\<SID>_Classes for COM InprocServer32/LocalServer32 hijacking.
+            for (root_raw, label, sub) in initial_sids
+                .iter()
+                .map(|sid| (HKEY_USERS as usize, format!("HKU\\{sid}_Classes"), format!("{sid}_Classes")))
+                .chain(std::iter::once((
+                    HKEY_CURRENT_USER as usize,
+                    "HKCU\\Software\\Classes".to_string(),
+                    r"Software\Classes".to_string(),
+                )))
+            {
+                let stop_c = Arc::clone(&stop_flag);
+                let cb_c = Arc::clone(&on_alert);
+                if let Ok(handle) = thread::Builder::new()
+                    .name("rubber-com-watch".to_string())
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_com_clsid_hijack(root_raw, &label, &sub, stop_event, stop_c, cb_c)
+                    })
+                {
+                    reg_threads.push(handle);
+                }
+            }
+
+            // Watch HKEY_USERS root for newly loaded user hives (late logins / RDP / Fast User Switch)
+            // and dynamically attach Run, RunOnce, Environment, and Classes\CLSID watchers.
+            {
+                let stop_h = Arc::clone(&stop_flag);
+                let cb_h = Arc::clone(&on_alert);
+                let seen_sids: HashSet<String> = initial_sids.into_iter().collect();
+                if let Ok(handle) = thread::Builder::new()
+                    .name("rubber-hku-hotplug".to_string())
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_hkey_users_hotplug(seen_sids, stop_event, stop_h, cb_h)
+                    })
+                {
+                    reg_threads.push(handle);
+                }
             }
 
             // Watch HKLM Image File Execution Options recursively for Debugger/MonitorProcess hijacks.
@@ -1254,9 +1351,53 @@ where
     let root = root_raw as HKEY;
     let wide_sub = to_wide_str(subkey);
     let mut hkey: HKEY = null_mut();
+    let mut created_later = false;
     let st = unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut hkey) };
     if st != ERROR_SUCCESS || hkey.is_null() {
-        return 0;
+        // Fresh profiles (e.g. newly loaded user hives) often lack `Run` until first written:
+        // wait on the parent key for subkey creation so we catch the initial persistence write.
+        let Some((parent_sub, _)) = subkey.rsplit_once('\\') else { return 0 };
+        let wide_par = to_wide_str(parent_sub);
+        let mut phkey: HKEY = null_mut();
+        if unsafe { RegOpenKeyExW(root, wide_par.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut phkey) }
+            != ERROR_SUCCESS
+            || phkey.is_null()
+        {
+            return 0;
+        }
+        let par_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if par_ev.is_null() {
+            unsafe { RegCloseKey(phkey) };
+            return 0;
+        }
+        use windows_sys::Win32::System::Registry::REG_NOTIFY_CHANGE_NAME;
+        while !stop_flag.load(Ordering::Relaxed) {
+            if unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut hkey) }
+                == ERROR_SUCCESS
+                && !hkey.is_null()
+            {
+                created_later = true;
+                break;
+            }
+            unsafe { ResetEvent(par_ev) };
+            if unsafe { RegNotifyChangeKeyValue(phkey, 0, REG_NOTIFY_CHANGE_NAME, par_ev, 1) }
+                != ERROR_SUCCESS
+            {
+                break;
+            }
+            let handles: [HANDLE; 2] = [par_ev, stop_event as HANDLE];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        unsafe {
+            CloseHandle(par_ev);
+            RegCloseKey(phkey);
+        }
+        if hkey.is_null() {
+            return 0;
+        }
     }
 
     let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
@@ -1265,8 +1406,27 @@ where
         return 0;
     }
 
-    let mut baseline = read_registry_run_values(root, subkey);
+    let mut baseline = if created_later {
+        HashMap::new()
+    } else {
+        read_registry_run_values(root, subkey)
+    };
     let mut changes = 0u64;
+    if created_later {
+        let current = read_registry_run_values(root, subkey);
+        for (name, val) in &current {
+            if value_filter.is_some_and(|req| !name.eq_ignore_ascii_case(req)) {
+                continue;
+            }
+            changes += 1;
+            on_alert(evaluate_persistence_entry(&PersistenceEntry {
+                key_path: key_display.to_string(),
+                value_name: name.clone(),
+                value_data: val.clone(),
+            }));
+        }
+        baseline = current;
+    }
 
     while !stop_flag.load(Ordering::Relaxed) {
         unsafe { ResetEvent(reg_event) };
@@ -1444,6 +1604,254 @@ where
         RegCloseKey(hkey);
     }
     changes
+}
+
+#[cfg(windows)]
+fn read_com_clsid_servers(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    classes_subkey: &str,
+) -> HashMap<String, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ,
+    };
+
+    let mut out = HashMap::new();
+    let clsid_sub = format!("{classes_subkey}\\CLSID");
+    let wide_clsid = to_wide_str(&clsid_sub);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(root, wide_clsid.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return out;
+    }
+    let mut idx = 0u32;
+    let mut buf = [0u16; 256];
+    while idx < 512 {
+        let mut len = buf.len() as u32;
+        let st = unsafe {
+            RegEnumKeyExW(hkey, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+        };
+        if st == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if st == ERROR_SUCCESS {
+            let guid = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
+            for srv in ["InprocServer32", "LocalServer32"] {
+                let srv_sub = format!("{clsid_sub}\\{guid}\\{srv}");
+                let vals = read_registry_run_values(root, &srv_sub);
+                if let Some(def_val) = vals.get("")
+                    && !def_val.trim().is_empty()
+                {
+                    out.insert(format!("{guid}\\{srv}"), def_val.clone());
+                }
+            }
+        }
+        idx += 1;
+    }
+    unsafe { RegCloseKey(hkey) };
+    out
+}
+
+#[cfg(windows)]
+fn watch_com_clsid_hijack<F>(
+    root_raw: usize,
+    key_display: &str,
+    classes_subkey: &str,
+    stop_event: usize,
+    stop_flag: Arc<AtomicBool>,
+    on_alert: Arc<F>,
+) -> u64
+where
+    F: Fn(BehaviorAlert) + Send + Sync,
+{
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, KEY_NOTIFY, KEY_READ,
+        REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    let root = root_raw as HKEY;
+    let wide_sub = to_wide_str(classes_subkey);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return 0;
+    }
+    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if reg_event.is_null() {
+        unsafe { RegCloseKey(hkey) };
+        return 0;
+    }
+
+    let mut baseline = read_com_clsid_servers(root, classes_subkey);
+    let mut changes = 0u64;
+    while !stop_flag.load(Ordering::Relaxed) {
+        unsafe { ResetEvent(reg_event) };
+        if unsafe {
+            RegNotifyChangeKeyValue(
+                hkey,
+                1,
+                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                reg_event,
+                1,
+            )
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
+        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let current = read_com_clsid_servers(root, classes_subkey);
+        for (name, val) in &current {
+            if baseline.get(name) != Some(val) {
+                let low = val.to_ascii_lowercase();
+                let risky = [
+                    "\\users\\public\\", "\\temp\\", "\\tmp\\", "\\downloads\\",
+                    "\\appdata\\roaming\\", "powershell", "cmd.exe", "mshta",
+                    "wscript", "cscript", "rundll32", "regsvr32", "scrobj.dll",
+                ]
+                .iter()
+                .any(|k| low.contains(k));
+                if risky {
+                    changes += 1;
+                    let findings = vec![
+                        Finding::new(
+                            "BEH.PERSISTENCE_COM_HIJACK",
+                            Category::Behavior,
+                            75,
+                            format!("User-hive COM InprocServer32/LocalServer32 hijack '{name}' -> '{val}'"),
+                        )
+                        .with_mitre("T1546.015"),
+                    ];
+                    on_alert(BehaviorAlert {
+                        timestamp: now_epoch_secs(),
+                        source: "registry_persistence",
+                        pid: None,
+                        subject: format!("{key_display}\\CLSID\\{name}"),
+                        detail_line: val.clone(),
+                        score: 75,
+                        severity: Severity::Malicious,
+                        findings,
+                        terminated: false,
+                    });
+                }
+            }
+        }
+        baseline = current;
+    }
+    unsafe {
+        CloseHandle(reg_event);
+        RegCloseKey(hkey);
+    }
+    changes
+}
+
+/// Watches `HKEY_USERS` for newly loaded user hives (`S-1-5-21-*`) after service startup and
+/// dynamically attaches Run/RunOnce/Environment/COM-CLSID watchers for late-arriving profiles.
+#[cfg(windows)]
+fn watch_hkey_users_hotplug<F>(
+    mut watched_sids: HashSet<String>,
+    stop_event: usize,
+    stop_flag: Arc<AtomicBool>,
+    on_alert: Arc<F>,
+) -> u64
+where
+    F: Fn(BehaviorAlert) + Send + Sync + 'static,
+{
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Registry::{
+        RegNotifyChangeKeyValue, HKEY_USERS, REG_NOTIFY_CHANGE_NAME,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects,
+    };
+
+    let hku_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if hku_event.is_null() {
+        return 0;
+    }
+    let mut children: Vec<JoinHandle<u64>> = Vec::new();
+    while !stop_flag.load(Ordering::Relaxed) {
+        unsafe { ResetEvent(hku_event) };
+        let _ = unsafe { RegNotifyChangeKeyValue(HKEY_USERS, 0, REG_NOTIFY_CHANGE_NAME, hku_event, 1) };
+        // Windows does not always signal RegNotifyChangeKeyValue on virtual root HKEY_USERS for
+        // RegLoadKey hive mounts, so combine event wait with a lightweight 750ms check.
+        let handles: [HANDLE; 2] = [hku_event, stop_event as HANDLE];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 750) };
+        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        for sid in loaded_user_sid_hives() {
+            if !watched_sids.insert(sid.clone()) {
+                continue;
+            }
+            for &subkey in HKCU_RUN_KEYS {
+                let full_sub = format!("{sid}\\{subkey}");
+                let label = format!("HKU\\{full_sub}");
+                let s = Arc::clone(&stop_flag);
+                let cb = Arc::clone(&on_alert);
+                if let Ok(h) = thread::Builder::new()
+                    .name("rubber-reg-dyn".to_string())
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_registry_run_key(HKEY_USERS as usize, &label, &full_sub, None, stop_event, s, cb)
+                    })
+                {
+                    children.push(h);
+                }
+            }
+            let env_sub = format!("{sid}\\Environment");
+            let env_lbl = format!("HKU\\{env_sub}");
+            let s = Arc::clone(&stop_flag);
+            let cb = Arc::clone(&on_alert);
+            if let Ok(h) = thread::Builder::new()
+                .name("rubber-reg-dyn".to_string())
+                .spawn(move || {
+                    let _ = crate::hardening::harden_current_thread_dacl();
+                    watch_registry_run_key(
+                        HKEY_USERS as usize,
+                        &env_lbl,
+                        &env_sub,
+                        Some("UserInitMprLogonScript"),
+                        stop_event,
+                        s,
+                        cb,
+                    )
+                })
+            {
+                children.push(h);
+            }
+            let cls_sub = format!("{sid}_Classes");
+            let cls_lbl = format!("HKU\\{cls_sub}");
+            let sc = Arc::clone(&stop_flag);
+            let cbc = Arc::clone(&on_alert);
+            if let Ok(h) = thread::Builder::new()
+                .name("rubber-com-dyn".to_string())
+                .spawn(move || {
+                    let _ = crate::hardening::harden_current_thread_dacl();
+                    watch_com_clsid_hijack(HKEY_USERS as usize, &cls_lbl, &cls_sub, stop_event, sc, cbc)
+                })
+            {
+                children.push(h);
+            }
+        }
+    }
+    unsafe { CloseHandle(hku_event) };
+    children.into_iter().filter_map(|h| h.join().ok()).sum()
 }
 
 #[cfg(windows)]
@@ -1636,5 +2044,23 @@ mod persist_cli_tests {
         };
         let a2 = evaluate_process(&sc_p).expect("sc.exe create script-host binPath must alert");
         assert!(a2.findings.iter().any(|f| f.rule_id == "BEH.SC_CREATE_PERSIST"));
+
+        let sam = ProcessInfo {
+            pid: 4102, parent_pid: 1000, exe_name: "reg.exe".into(), parent_name: None, image_path: None,
+            command_line: Some(r"reg.exe save HKLM\SAM C:\Windows\Temp\s.hiv /y".into()),
+        };
+        assert!(evaluate_process(&sam).unwrap().findings.iter().any(|f| f.rule_id == "BEH.CRED_HIVE_DUMP"));
+
+        let fw = ProcessInfo {
+            pid: 4103, parent_pid: 1000, exe_name: "netsh.exe".into(), parent_name: None, image_path: None,
+            command_line: Some(r#"netsh advfirewall firewall add rule name=X dir=in action=allow program="C:\Users\Public\x.exe""#.into()),
+        };
+        assert!(evaluate_process(&fw).unwrap().findings.iter().any(|f| f.rule_id == "BEH.FIREWALL_TAMPER"));
+
+        let ps_short = ProcessInfo {
+            pid: 4104, parent_pid: 1000, exe_name: "powershell.exe".into(), parent_name: None, image_path: None,
+            command_line: Some("powershell.exe -ep b -w 1 -e VwByAGkAdABlAA==".into()),
+        };
+        assert!(evaluate_process(&ps_short).unwrap().findings.iter().any(|f| f.rule_id == "BEH.PS_STEALTH_FLAGS"));
     }
 }
