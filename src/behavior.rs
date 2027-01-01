@@ -574,6 +574,32 @@ fn evaluate_command_line(
     {
         push("BEH.LOLBIN_FORFILES", 65, "forfiles /c indirect command execution proxy", Some("T1202"));
     }
+    if (exe_lower == "reg.exe" || lower.contains("reg ") || lower.contains("reg.exe"))
+        && lower.contains(" add ")
+        && [
+            "\\currentversion\\run",
+            "image file execution options",
+            "userinitmprlogonscript",
+            "\\currentversion\\winlogon",
+            "appinit_dlls",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        push("BEH.REG_PERSIST_CLI", 70, "reg.exe add writes high-risk registry persistence key", Some("T1547.001"));
+    }
+    if (exe_lower == "sc.exe" || lower.contains("sc ") || lower.contains("sc.exe"))
+        && (lower.contains(" create ") || lower.contains(" config "))
+        && lower.contains("binpath")
+        && [
+            "cmd", "powershell", "pwsh", "mshta", "wscript", "rundll32", "regsvr32",
+            "\\temp\\", "\\users\\public\\", "\\downloads\\", "\\appdata\\",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        push("BEH.SC_CREATE_PERSIST", 75, "sc.exe registers/modifies service with script host or drop-zone binPath", Some("T1543.003"));
+    }
 
     // 7. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
     let stealth_flags = [
@@ -1027,36 +1053,65 @@ impl BehaviorMonitor {
             .map_err(|e| format!("Failed to spawn process monitor: {e}"))?;
         let _ = ready_rx.recv();
 
-        // Spawn zero-polling registry persistence watchers across HKCU, HKLM, and all loaded
-        // interactive HKEY_USERS\<SID> hives (covers both user-mode desktop and LOCAL SYSTEM service).
+        // Spawn zero-polling registry persistence watchers across HKCU, HKLM, all loaded
+        // interactive HKEY_USERS\<SID> hives (Run/RunOnce + Environment\UserInitMprLogonScript),
+        // and HKLM IFEO Debugger subkeys.
         let mut reg_threads = Vec::new();
         #[cfg(windows)]
         if cfg.watch_registry {
             use windows_sys::Win32::System::Registry::{
                 HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
             };
-            let mut targets: Vec<(usize, String, String)> = Vec::new();
+            let mut targets: Vec<(usize, String, String, Option<&'static str>)> = Vec::new();
             for &subkey in HKCU_RUN_KEYS {
-                targets.push((HKEY_CURRENT_USER as usize, format!("HKCU\\{subkey}"), subkey.to_string()));
-                targets.push((HKEY_LOCAL_MACHINE as usize, format!("HKLM\\{subkey}"), subkey.to_string()));
+                targets.push((HKEY_CURRENT_USER as usize, format!("HKCU\\{subkey}"), subkey.to_string(), None));
+                targets.push((HKEY_LOCAL_MACHINE as usize, format!("HKLM\\{subkey}"), subkey.to_string(), None));
             }
+            targets.push((
+                HKEY_CURRENT_USER as usize,
+                "HKCU\\Environment".to_string(),
+                "Environment".to_string(),
+                Some("UserInitMprLogonScript"),
+            ));
             for sid in loaded_user_sid_hives() {
                 for &subkey in HKCU_RUN_KEYS {
                     let full_sub = format!("{sid}\\{subkey}");
-                    targets.push((HKEY_USERS as usize, format!("HKU\\{full_sub}"), full_sub));
+                    targets.push((HKEY_USERS as usize, format!("HKU\\{full_sub}"), full_sub, None));
                 }
+                let env_sub = format!("{sid}\\Environment");
+                targets.push((
+                    HKEY_USERS as usize,
+                    format!("HKU\\{env_sub}"),
+                    env_sub,
+                    Some("UserInitMprLogonScript"),
+                ));
             }
-            for (root_raw, label, sub) in targets {
+            for (root_raw, label, sub, val_filter) in targets {
                 let stop_r = Arc::clone(&stop_flag);
                 let cb_r = Arc::clone(&on_alert);
                 let handle = thread::Builder::new()
                     .name("rubber-reg-watch".to_string())
                     .spawn(move || {
                         let _ = crate::hardening::harden_current_thread_dacl();
-                        watch_registry_run_key(root_raw, &label, &sub, stop_event, stop_r, cb_r)
+                        watch_registry_run_key(root_raw, &label, &sub, val_filter, stop_event, stop_r, cb_r)
                     })
                     .map_err(|e| format!("Failed to spawn registry monitor: {e}"))?;
                 reg_threads.push(handle);
+            }
+
+            // Watch HKLM Image File Execution Options recursively for Debugger/MonitorProcess hijacks.
+            {
+                let stop_i = Arc::clone(&stop_flag);
+                let cb_i = Arc::clone(&on_alert);
+                if let Ok(handle) = thread::Builder::new()
+                    .name("rubber-ifeo-watch".to_string())
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_ifeo_debugger_key(stop_event, stop_i, cb_i)
+                    })
+                {
+                    reg_threads.push(handle);
+                }
             }
 
             // Watch `C:\Windows\System32\Tasks` directly via zero-polling `ReadDirectoryChangesW`
@@ -1178,6 +1233,7 @@ fn watch_registry_run_key<F>(
     root_raw: usize,
     key_display: &str,
     subkey: &str,
+    value_filter: Option<&str>,
     stop_event: usize,
     stop_flag: Arc<AtomicBool>,
     on_alert: Arc<F>,
@@ -1232,6 +1288,11 @@ where
 
         let current = read_registry_run_values(root, subkey);
         for (name, val) in &current {
+            if let Some(req) = value_filter
+                && !name.eq_ignore_ascii_case(req)
+            {
+                continue;
+            }
             if baseline.get(name) != Some(val) {
                 changes += 1;
                 let alert = evaluate_persistence_entry(&PersistenceEntry {
@@ -1245,6 +1306,139 @@ where
         baseline = current;
     }
 
+    unsafe {
+        CloseHandle(reg_event);
+        RegCloseKey(hkey);
+    }
+    changes
+}
+
+#[cfg(windows)]
+fn read_ifeo_debuggers(ifeo_subkey: &str) -> HashMap<String, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    let mut out = HashMap::new();
+    let wide_sub = to_wide_str(ifeo_subkey);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return out;
+    }
+    let mut idx = 0u32;
+    let mut buf = [0u16; 256];
+    loop {
+        let mut len = buf.len() as u32;
+        let st = unsafe {
+            RegEnumKeyExW(hkey, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+        };
+        if st == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if st == ERROR_SUCCESS {
+            let sub_name = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
+            let full_sub = format!("{ifeo_subkey}\\{sub_name}");
+            let vals = read_registry_run_values(HKEY_LOCAL_MACHINE, &full_sub);
+            for (k, v) in vals {
+                if k.eq_ignore_ascii_case("Debugger") || k.eq_ignore_ascii_case("MonitorProcess") {
+                    out.insert(format!("{sub_name}\\{k}"), v);
+                }
+            }
+        }
+        idx += 1;
+    }
+    unsafe { RegCloseKey(hkey) };
+    out
+}
+
+#[cfg(windows)]
+fn watch_ifeo_debugger_key<F>(
+    stop_event: usize,
+    stop_flag: Arc<AtomicBool>,
+    on_alert: Arc<F>,
+) -> u64
+where
+    F: Fn(BehaviorAlert) + Send + Sync,
+{
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY,
+        KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    const IFEO_SUB: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    let wide_sub = to_wide_str(IFEO_SUB);
+    let mut hkey: HKEY = null_mut();
+    if unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_sub.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut hkey)
+    } != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return 0;
+    }
+    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if reg_event.is_null() {
+        unsafe { RegCloseKey(hkey) };
+        return 0;
+    }
+
+    let mut baseline = read_ifeo_debuggers(IFEO_SUB);
+    let mut changes = 0u64;
+    while !stop_flag.load(Ordering::Relaxed) {
+        unsafe { ResetEvent(reg_event) };
+        if unsafe {
+            RegNotifyChangeKeyValue(
+                hkey,
+                1,
+                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                reg_event,
+                1,
+            )
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
+        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let current = read_ifeo_debuggers(IFEO_SUB);
+        for (name, val) in &current {
+            if baseline.get(name) != Some(val) {
+                changes += 1;
+                let mut alert = evaluate_persistence_entry(&PersistenceEntry {
+                    key_path: format!("HKLM\\{IFEO_SUB}"),
+                    value_name: name.clone(),
+                    value_data: val.clone(),
+                });
+                alert.findings.push(
+                    Finding::new(
+                        "BEH.PERSISTENCE_IFEO_DEBUGGER",
+                        Category::Behavior,
+                        45,
+                        format!("IFEO Debugger hijack registered at '{name}'"),
+                    )
+                    .with_mitre("T1546.012"),
+                );
+                alert.score = score_findings(&alert.findings);
+                alert.severity = Severity::from_score(alert.score);
+                on_alert(alert);
+            }
+        }
+        baseline = current;
+    }
     unsafe {
         CloseHandle(reg_event);
         RegCloseKey(hkey);
@@ -1409,4 +1603,38 @@ where
         CloseHandle(dir_handle);
     }
     changes
+}
+
+#[cfg(test)]
+mod persist_cli_tests {
+    use super::*;
+
+    #[test]
+    fn catches_reg_add_ifeo_and_sc_create_persistence_cli() {
+        let reg_p = ProcessInfo {
+            pid: 4100,
+            parent_pid: 1000,
+            exe_name: "reg.exe".into(),
+            parent_name: Some("cmd.exe".into()),
+            image_path: None,
+            command_line: Some(
+                r#"reg.exe add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\app.exe" /v Debugger /d "cmd /c powershell -w hidden" /f"#.into(),
+            ),
+        };
+        let a1 = evaluate_process(&reg_p).expect("reg.exe IFEO add must alert");
+        assert!(a1.findings.iter().any(|f| f.rule_id == "BEH.REG_PERSIST_CLI"));
+
+        let sc_p = ProcessInfo {
+            pid: 4101,
+            parent_pid: 1000,
+            exe_name: "sc.exe".into(),
+            parent_name: Some("cmd.exe".into()),
+            image_path: None,
+            command_line: Some(
+                r#"sc.exe create EvilSvc binPath= "cmd.exe /c powershell.exe -nop -w hidden -c echo hi""#.into(),
+            ),
+        };
+        let a2 = evaluate_process(&sc_p).expect("sc.exe create script-host binPath must alert");
+        assert!(a2.findings.iter().any(|f| f.rule_id == "BEH.SC_CREATE_PERSIST"));
+    }
 }

@@ -84,7 +84,7 @@ impl RansomwareConfig {
             auto_rollback: true,
             freeze_offenders: false,
             burst_threshold: 5,
-            burst_window: Duration::from_secs(5),
+            burst_window: Duration::from_secs(30),
             max_backup_file_bytes: 10 * 1024 * 1024,
             max_total_backup_bytes: 256 * 1024 * 1024,
         }
@@ -377,6 +377,44 @@ pub fn has_corrupted_structured_magic(path: &Path, bytes: &[u8]) -> bool {
         "jpg" | "jpeg" => !bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
         _ => false,
     }
+}
+
+/// Detects low-entropy XOR / binary corruption of previously printable text documents
+/// (e.g. XOR-0x55 encryption keeps Shannon entropy < 6.0 while destroying whitespace/UTF-8).
+pub fn has_corrupted_text_payload(path: &Path, bytes: &[u8]) -> bool {
+    if bytes.len() < 256 {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt" | "csv" | "md" | "json" | "xml" | "yaml" | "yml" | "toml" | "ini" | "log"
+    ) {
+        return false;
+    }
+    let sample = &bytes[..bytes.len().min(1024)];
+    if std::str::from_utf8(sample).is_err() && !sample.starts_with(&[0xFF, 0xFE]) && !sample.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    let ctrl = sample
+        .iter()
+        .filter(|&&b| b == 0 || (b < 0x09) || (b > 0x0D && b < 0x20) || b == 0x7F)
+        .count();
+    let rare_sym_or_ctrl = sample
+        .iter()
+        .filter(|&&b| {
+            b == 0
+                || b < 0x09
+                || (b > 0x0D && b < 0x20)
+                || b == 0x7F
+                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'*' | b';' | b'?' | b'@' | b'^' | b'_' | b'`' | b'|' | b'~')
+        })
+        .count();
+    let has_ws = sample.iter().any(|&b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'));
+    let has_nl = sample.contains(&b'\n');
+    ctrl * 10 > sample.len() || !has_ws || (!has_nl && rare_sym_or_ctrl * 100 >= sample.len() * 14)
 }
 
 #[derive(Debug, Clone)]
@@ -731,7 +769,7 @@ where
             rename_hits.push_back((now, new_p.clone()));
         }
 
-        // 3. High-Entropy Overwrite & Structured-Magic-Corruption Check (bounded 1 MiB read prevents OOM DoS).
+        // 3. High-Entropy Overwrite, Magic-Byte Corruption (even low-entropy XOR!), & Text Corruption Check.
         if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_))
             && let Some(baseline) = index.get(&norm)
             && let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
@@ -741,11 +779,24 @@ where
             let entropy_spike = baseline.baseline_entropy < 6.2
                 && new_ent >= 7.2
                 && (new_ent - baseline.baseline_entropy) >= 1.5;
-            // Catches in-place encryption of already-compressed formats (.docx/.xlsx/.pdf/.png/.jpg).
-            let magic_corrupted = new_ent >= 7.4 && has_corrupted_structured_magic(&path, &bytes);
-            if entropy_spike || magic_corrupted {
-                entropy_hits.push_back((now, path.clone()));
+            // Catches in-place encryption of structured docs (.docx/.pdf/.png/.jpg) at ANY entropy (incl. XOR/Base64).
+            let magic_corrupted = has_corrupted_structured_magic(&path, &bytes);
+            let text_corrupted = baseline.baseline_entropy < 6.0 && has_corrupted_text_payload(&path, &bytes);
+            if entropy_spike || magic_corrupted || text_corrupted {
+                // During a 15s post-incident grace window right after a confirmed ransomware rollback,
+                // immediately restore any additional file encrypted by a still-running slow encryptor.
+                if cfg.auto_rollback && now.duration_since(last_rollback) < Duration::from_secs(15) {
+                    if let Ok(true) = vault.restore_entry(baseline) {
+                        recently_restored.insert(norm.clone(), Instant::now());
+                        stats.files_restored += 1;
+                    }
+                } else {
+                    entropy_hits.push_back((now, path.clone()));
+                }
             } else if new_ent < 6.5
+                && entropy_hits.is_empty()
+                && rename_hits.is_empty()
+                && now_epoch_secs().saturating_sub(baseline.backed_up_at) >= 30
                 && let Ok(Some(updated)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
             {
                 index.insert(norm, updated);
@@ -968,4 +1019,19 @@ fn freeze_locking_processes(paths: &[PathBuf]) -> Vec<u32> {
         }
     }
     frozen
+}
+
+#[cfg(test)]
+mod rw_evasion_tests {
+    use super::*;
+
+    #[test]
+    fn catches_low_entropy_xor_text_corruption_without_fp() {
+        let clean = "Quarterly ledger row with normal whitespace and ASCII text.\r\n".repeat(8);
+        assert!(!has_corrupted_text_payload(Path::new("ledger.txt"), clean.as_bytes()));
+        let xored: Vec<u8> = clean.bytes().map(|b| b ^ 0x55).collect();
+        assert!(has_corrupted_text_payload(Path::new("ledger.txt"), &xored));
+        assert!(has_corrupted_structured_magic(Path::new("contract.docx"), &xored));
+        assert!(has_corrupted_structured_magic(Path::new("statement.pdf"), &xored));
+    }
 }

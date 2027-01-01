@@ -85,12 +85,15 @@ pub fn evaluate_private_exec_region(
     signatures: &SignatureDb,
     out: &mut Vec<Finding>,
 ) {
-    // 1. Embedded MZ + PE header inside unbacked MEM_PRIVATE executable memory (Reflective DLL / Hollowing).
+    // 1. Embedded MZ + PE header (or MZ-stomped / e_lfanew-stomped PE header like Cobalt Strike
+    //    `pe_stomping`) inside unbacked executable memory.
+    let mut pe_found = false;
     if buf.len() >= 0x40 && &buf[0..2] == b"MZ" {
         let pe_off = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]) as usize;
         if pe_off.checked_add(4).is_some_and(|end| end <= buf.len())
             && &buf[pe_off..pe_off + 4] == b"PE\0\0"
         {
+            pe_found = true;
             out.push(
                 Finding::new(
                     "MEM.UNBACKED_PE_INJECTION",
@@ -103,6 +106,19 @@ pub fn evaluate_private_exec_region(
                 .with_mitre("T1055.001"),
             );
         }
+    }
+    if !pe_found && has_stomped_pe_header(buf) {
+        out.push(
+            Finding::new(
+                "MEM.STOMPED_PE_INJECTION",
+                Category::MemoryHeuristic,
+                85,
+                format!(
+                    "Unbacked executable region at 0x{base_addr:x} ({protect_label}) contains MZ-stomped PE/COFF image header"
+                ),
+            )
+            .with_mitre("T1055.001"),
+        );
     }
 
     // 2. Signature match inside unbacked executable memory.
@@ -637,6 +653,30 @@ fn collect_thread_start_addresses(target_pid: u32) -> HashSet<usize> {
     out
 }
 
+/// Detects MZ-stomped reflective PEs (`PE\0\0` + valid COFF Machine/Sections/OptionalHeader magic)
+/// within the first 1 KiB of an unbacked executable memory region.
+fn has_stomped_pe_header(buf: &[u8]) -> bool {
+    let max_off = buf.len().saturating_sub(28).min(0x400);
+    let mut off = 0x40usize;
+    while off <= max_off {
+        if &buf[off..off + 4] == b"PE\0\0" {
+            let machine = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+            let num_sections = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
+            let opt_sz = u16::from_le_bytes([buf[off + 20], buf[off + 21]]);
+            let opt_magic = u16::from_le_bytes([buf[off + 24], buf[off + 25]]);
+            if matches!(machine, 0x8664 | 0x014C | 0xAA64)
+                && (1..=32).contains(&num_sections)
+                && (0x60..=0x200).contains(&opt_sz)
+                && matches!(opt_magic, 0x020B | 0x010B)
+            {
+                return true;
+            }
+        }
+        off += 4;
+    }
+    false
+}
+
 #[cfg(not(windows))]
 fn scan_single_process(
     _pid: u32,
@@ -645,4 +685,23 @@ fn scan_single_process(
     _signatures: &SignatureDb,
 ) -> Option<(usize, Vec<Finding>)> {
     None
+}
+
+#[cfg(test)]
+mod mem_tests {
+    use super::*;
+
+    #[test]
+    fn catches_mz_stomped_reflective_pe_header() {
+        let mut buf = vec![0u8; 512];
+        // Zeroed MZ (pe_stomping), valid PE\0\0 + AMD64 + 1 section + PE32+ opt header.
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x54..0x56].copy_from_slice(&0xF0u16.to_le_bytes());
+        buf[0x58..0x5A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        let mut findings = Vec::new();
+        evaluate_private_exec_region(0x1000_0000, "RWX", &buf, &SignatureDb::built_in(), &mut findings);
+        assert!(findings.iter().any(|f| f.rule_id == "MEM.STOMPED_PE_INJECTION"));
+    }
 }

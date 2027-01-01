@@ -158,7 +158,12 @@ fn all_user_service_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
                 watch_dirs.push(p);
                 continue;
             }
-            for sub in ["Downloads", "Desktop", r"AppData\Local\Temp"] {
+            for sub in [
+                "Downloads",
+                "Desktop",
+                r"AppData\Local\Temp",
+                r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+            ] {
                 let d = p.join(sub);
                 if d.is_dir() {
                     watch_dirs.push(d);
@@ -172,9 +177,14 @@ fn all_user_service_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
             }
         }
     }
-    let win_temp = PathBuf::from(r"C:\Windows\Temp");
-    if win_temp.is_dir() {
-        watch_dirs.push(win_temp);
+    for global_dir in [
+        r"C:\Windows\Temp",
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup",
+    ] {
+        let p = PathBuf::from(global_dir);
+        if p.is_dir() {
+            watch_dirs.push(p);
+        }
     }
     if watch_dirs.is_empty() {
         watch_dirs = default_watch_paths();

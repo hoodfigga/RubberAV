@@ -13,3 +13,4 @@
 *.rqv
 *.manifest
 bench/last_vm_report.json
+bench/last_wave4_report.json
