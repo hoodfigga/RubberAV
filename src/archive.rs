@@ -12,7 +12,29 @@ use crate::scanner::{ScanConfig, ScanEngine};
 use crate::verdict::{Category, Finding};
 
 pub fn looks_like_zip(data: &[u8]) -> bool {
-    data.len() >= 4 && &data[0..4] == b"PK\x03\x04"
+    if data.len() >= 4 && &data[0..4] == b"PK\x03\x04" {
+        return true;
+    }
+    // Also detect polyglot / prepended-header ZIPs (e.g. GIF89a + ZIP) via valid EOCD + CD magic.
+    if data.len() < 22 {
+        return false;
+    }
+    let min_eocd = data.len().saturating_sub(22 + 4096);
+    for i in (min_eocd..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let cd_sz = read_u32(data, i + 12) as usize;
+            let cd_off = read_u32(data, i + 16) as usize;
+            if cd_sz >= 46
+                && let Some(actual_cd) = i.checked_sub(cd_sz)
+                && actual_cd >= cd_off
+                && actual_cd + 4 <= data.len()
+                && &data[actual_cd..actual_cd + 4] == b"PK\x01\x02"
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn looks_like_gzip(data: &[u8]) -> bool {
@@ -73,10 +95,23 @@ pub(crate) fn parse_zip_directory(data: &[u8], max_entries: usize) -> Option<(us
         }
     }
 
-    let cd_start = usize::try_from(cd_offset).ok()?;
-    let cd_end = cd_start
-        .checked_add(usize::try_from(cd_size).ok()?)?
-        .min(data.len());
+    let cd_sz_usize = usize::try_from(cd_size).ok()?;
+    let mut cd_start = usize::try_from(cd_offset).ok()?;
+    let mut base_delta = 0usize;
+    // Support prepended-prefix polyglot ZIPs (e.g. GIF/JPEG/SFX + ZIP) where actual CD is shifted by prefix length.
+    if cd_start + 4 > data.len() || &data[cd_start..cd_start + 4] != b"PK\x01\x02" {
+        if let Some(actual_cd) = eocd_pos.checked_sub(cd_sz_usize)
+            && actual_cd >= cd_start
+            && actual_cd + 4 <= data.len()
+            && &data[actual_cd..actual_cd + 4] == b"PK\x01\x02"
+        {
+            base_delta = actual_cd - cd_start;
+            cd_start = actual_cd;
+        } else {
+            return None;
+        }
+    }
+    let cd_end = cd_start.checked_add(cd_sz_usize)?.min(data.len());
     if cd_start >= data.len() {
         return None;
     }
@@ -121,7 +156,7 @@ pub(crate) fn parse_zip_directory(data: &[u8], max_entries: usize) -> Option<(us
             );
         }
 
-        let lfh = usize::try_from(lfh_off).ok();
+        let lfh = usize::try_from(lfh_off).ok().and_then(|o| o.checked_add(base_delta));
         if let Some(l_off) = lfh
             && l_off.checked_add(30).is_some_and(|e| e <= data.len())
             && &data[l_off..l_off + 4] == b"PK\x03\x04"

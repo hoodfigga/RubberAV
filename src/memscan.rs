@@ -669,9 +669,9 @@ fn collect_thread_start_addresses(target_pid: u32) -> HashSet<usize> {
 }
 
 /// Detects MZ-stomped OR bootstrap-prefixed (Donut/sRDI/UDRL) reflective PEs (`PE\0\0` + valid
-/// COFF Machine/Sections/OptionalHeader magic) anywhere within the first 64 KiB of an unbacked exec region.
+/// COFF Machine/Sections/OptionalHeader magic) anywhere within the unbacked exec region buffer (up to 512 KiB).
 fn has_stomped_pe_header(buf: &[u8]) -> bool {
-    let max_off = buf.len().saturating_sub(28).min(64 * 1024);
+    let max_off = buf.len().saturating_sub(28);
     let mut off = 0x40usize;
     while off <= max_off {
         if &buf[off..off + 4] == b"PE\0\0" {

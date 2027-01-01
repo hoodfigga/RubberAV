@@ -37,7 +37,7 @@ pub fn is_html_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Inspects `.lnk`, `.url`, PDF, and HTML/HTA/SVG smuggling files. Returns the detected `FileKind` if matched.
+/// Inspects `.lnk`, `.url`, `.rtf`, PDF, and HTML/HTA/SVG smuggling files. Returns the detected `FileKind` if matched.
 pub fn analyze_non_archive_document(
     path: &Path,
     data: &[u8],
@@ -51,6 +51,10 @@ pub fn analyze_non_archive_document(
         analyze_url_shortcut(data, out);
         return Some(FileKind::Lnk);
     }
+    if looks_like_rtf(data) {
+        analyze_rtf(data, out);
+        return Some(FileKind::Document);
+    }
     if looks_like_pdf(data) {
         analyze_pdf(data, out);
         return Some(FileKind::Pdf);
@@ -60,6 +64,78 @@ pub fn analyze_non_archive_document(
         return Some(FileKind::Html);
     }
     None
+}
+
+fn looks_like_rtf(data: &[u8]) -> bool {
+    let head = &data[..data.len().min(16)];
+    let trimmed = head.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &head[i..]).unwrap_or(&[]);
+    trimmed.starts_with(b"{\\rt")
+}
+
+/// Inspects RTF (`{\rtf1`) documents for OLE exploit objects (`Equation.3`, `OLE2Link`,
+/// `\objautlink`/`\objupdate`) and hex-encoded `\objdata` PE/URL/shell payloads.
+pub fn analyze_rtf(data: &[u8], out: &mut Vec<Finding>) {
+    let slice = &data[..data.len().min(2 * 1024 * 1024)];
+    let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
+
+    let has_obj = lower.contains("\\object") || lower.contains("\\objdata");
+    if !has_obj {
+        return;
+    }
+    let has_autolink = lower.contains("\\objautlink") || lower.contains("\\objupdate") || lower.contains("\\objlink");
+    let has_exploit_class = ["equation.3", "ole2link", "0002ce02", "d27cdb6e"]
+        .iter()
+        .any(|k| lower.contains(k));
+
+    // Decode hex nibble stream inside `\objdata ... }` (ignoring RTF whitespace/newlines).
+    let mut obj_decoded = Vec::new();
+    if let Some(pos) = lower.find("\\objdata") {
+        let mut nibbles = Vec::new();
+        for &b in &slice[pos + 8..slice.len().min(pos + 128 * 1024)] {
+            if b == b'}' {
+                break;
+            }
+            let val = match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let Some(v) = val {
+                nibbles.push(v);
+            }
+        }
+        for pair in nibbles.as_chunks::<2>().0 {
+            obj_decoded.push((pair[0] << 4) | pair[1]);
+        }
+    }
+    let obj_text_low = String::from_utf8_lossy(&obj_decoded).to_ascii_lowercase();
+    let has_embedded_exec_or_url = obj_decoded.windows(2).any(|w| w == b"MZ")
+        || ["equation.3", "ole2link", "http://", "https://", "powershell", "cmd.exe", "mshta"]
+            .iter()
+            .any(|k| obj_text_low.contains(k));
+
+    if has_exploit_class || (has_autolink && has_embedded_exec_or_url) {
+        out.push(
+            Finding::new(
+                "RTF.EXPLOIT_OBJECT",
+                Category::ScriptHeuristic,
+                75,
+                "RTF embeds high-risk OLE exploit/autolink object (Equation.3 / OLE2Link / remote payload)",
+            )
+            .with_mitre("T1203"),
+        );
+    } else if has_embedded_exec_or_url {
+        out.push(
+            Finding::new(
+                "RTF.EMBEDDED_PAYLOAD",
+                Category::ScriptHeuristic,
+                70,
+                "RTF \\objdata embeds executable (MZ) or remote/shell payload",
+            )
+            .with_mitre("T1204.002"),
+        );
+    }
 }
 
 fn looks_like_url_shortcut(path: &Path, data: &[u8]) -> bool {
@@ -549,5 +625,15 @@ mod url_tests {
         let mut clean = Vec::new();
         analyze_url_shortcut(b"[InternetShortcut]\r\nURL=https://github.com/hoodfigga/RubberAV\r\n", &mut clean);
         assert!(clean.is_empty(), "benign https bookmark must not alert: {clean:?}");
+
+        let mut rtf_bad = Vec::new();
+        analyze_rtf(
+            br"{\rtf1\ansi{\object\objautlink{\*\objclass Equation.3}{\*\objdata 4d5a687474703a2f2f3139382e35312e3130302e39}}}",
+            &mut rtf_bad,
+        );
+        assert!(rtf_bad.iter().any(|f| f.rule_id == "RTF.EXPLOIT_OBJECT"));
+        let mut rtf_clean = Vec::new();
+        analyze_rtf(br"{\rtf1\ansi Hello benign RTF document.}", &mut rtf_clean);
+        assert!(rtf_clean.is_empty());
     }
 }

@@ -671,6 +671,31 @@ fn evaluate_command_line(
     {
         push("BEH.LOLBIN_PROXY_EXEC", 65, "certreq -Post HTTP exfiltration/staging LOLBin", Some("T1105"));
     }
+    if (exe_lower == "cscript.exe" || exe_lower == "wscript.exe" || lower.contains("cscript") || lower.contains("wscript"))
+        && (lower.contains("//e:") || lower.contains(" /e:"))
+    {
+        push("BEH.LOLBIN_WSCRIPT_ENGINE_FORCE", 70, "wscript/cscript //E: forces script-engine execution on arbitrary extension", Some("T1059.007"));
+    }
+    if (exe_lower == "conhost.exe" || lower.contains("conhost"))
+        && lower.contains("--headless")
+        && ["cmd", "powershell", "pwsh", "mshta", "wscript", "rundll32", "regsvr32", "certutil"]
+            .iter()
+            .any(|k| lower.contains(k))
+    {
+        push("BEH.LOLBIN_CONHOST_HEADLESS", 70, "conhost --headless conceals shell/LOLBin console execution", Some("T1202"));
+    }
+    if lower.contains("frombase64string(") && (lower.contains("iex") || lower.contains("invoke-expression")) {
+        push("BEH.PS_B64_INMEMORY_EXEC", 55, "Inline FromBase64String decoded directly into PowerShell execution", Some("T1027"));
+    }
+    if (lower.contains("add-type") || lower.contains("dllimport"))
+        && ["virtualalloc", "virtualprotect", "writeprocessmemory", "createthread", "createremotethread"]
+            .iter()
+            .filter(|k| lower.contains(**k))
+            .count()
+            >= 2
+    {
+        push("BEH.FILELESS_PINVOKE_INJECTOR", 75, "PowerShell command invokes fileless P/Invoke Win32 memory-injection APIs", Some("T1055"));
+    }
 
     // 7. Stacked PowerShell stealth / bypass flags (unified token-based prefix parser).
     let (stealth_flags, _) = crate::script::count_ps_stealth_flags(lower);
