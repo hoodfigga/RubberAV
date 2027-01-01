@@ -206,7 +206,23 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
     let rel_path = read_counted(has_rel_path);
     let work_dir = read_counted(has_working_dir);
     let args = read_counted(has_arguments);
-    let _icon = read_counted(has_icon_loc);
+    let icon = read_counted(has_icon_loc);
+
+    let is_remote_unc = |s: &str| {
+        let t = s.trim();
+        t.starts_with(r"\\") && !t.starts_with(r"\\?\") && !t.starts_with(r"\\.\")
+    };
+    if is_remote_unc(&icon) || is_remote_unc(&rel_path) || is_remote_unc(&work_dir) {
+        out.push(
+            Finding::new(
+                "LNK.REMOTE_UNC_NTLM_LEAK",
+                Category::ScriptHeuristic,
+                70,
+                "Windows Shortcut (.lnk) references remote UNC path/IconLocation (zero-click NTLMv2 leak or SMB execution)",
+            )
+            .with_mitre("T1187"),
+        );
+    }
 
     let combined = format!("{rel_path} {work_dir} {args}");
     let lower = combined.to_ascii_lowercase();
@@ -481,14 +497,19 @@ pub fn analyze_pdf(data: &[u8], out: &mut Vec<Finding>) {
     }
 }
 
-/// Detects HTML/HTA/SVG smuggling droppers assembling payloads client-side via `atob` + `Blob`.
+/// Detects HTML/HTA/SVG smuggling droppers assembling payloads client-side via `atob`,
+/// `fromCharCode`, or `fetch("data:...;base64,...")` + Blob/programmatic download.
 pub fn analyze_html_smuggling(data: &[u8], out: &mut Vec<Finding>) {
     let slice = &data[..data.len().min(2 * 1024 * 1024)];
     let lower = String::from_utf8_lossy(slice).to_ascii_lowercase();
 
     let has_script = lower.contains("<script") || lower.contains("hta:application");
-    let has_decode = lower.contains("atob(") || lower.contains("fromcharcode(");
-    let has_blob = (lower.contains("new blob(") || lower.contains("uint8array"))
+    let has_decode = lower.contains("atob(")
+        || lower.contains("fromcharcode(")
+        || (lower.contains("data:") && lower.contains(";base64,"));
+    let has_blob = (lower.contains("new blob(")
+        || lower.contains("uint8array")
+        || lower.contains(".blob("))
         && (lower.contains("createobjecturl") || lower.contains("mssaveoropenblob"));
     let has_autodl = lower.contains(".download") || lower.contains(".click()");
 
@@ -498,7 +519,7 @@ pub fn analyze_html_smuggling(data: &[u8], out: &mut Vec<Finding>) {
                 "HTML.SMUGGLING_DROPPER",
                 Category::ScriptHeuristic,
                 70,
-                "HTML/SVG script reconstructs a binary payload via atob + Blob + programmatic download",
+                "HTML/SVG script reconstructs a binary payload via Base64/data-URI + Blob + programmatic download",
             )
             .with_mitre("T1027.006"),
         );

@@ -668,6 +668,11 @@ where
     let mut rename_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut delete_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut suspected_ransom_files: HashSet<PathBuf> = HashSet::new();
+    // Tracks protected docs renamed to arbitrary unseen extensions (e.g. `doc.txt` -> `doc.txt.z9k3x1`)
+    // so rename-first-then-encrypt ransomware cannot evade baseline lookup or hardcoded extension lists.
+    let mut pending_rename_old: Option<(Instant, PathBuf, BackupEntry)> = None;
+    let mut renamed_targets: HashMap<String, (PathBuf, BackupEntry)> = HashMap::new();
+    let mut enrolled_at: HashMap<String, Instant> = HashMap::new();
     let mut last_rollback = Instant::now() - Duration::from_secs(60);
     let mut last_rollback_dirs: HashSet<String> = HashSet::new();
     let mut followup_rollback_at: Option<Instant> = None;
@@ -681,6 +686,13 @@ where
             let (extra_restored, _) =
                 perform_rollback(vault, &suspected_ransom_files, &mut recently_restored);
             suspected_ransom_files.clear();
+            // Clear trailing burst events from the already-mitigated folder(s).
+            for q in [&mut entropy_hits, &mut rename_hits, &mut delete_hits] {
+                q.retain(|(_, p)| {
+                    let par = p.parent().map(|d| normalize_path_str(&d.to_string_lossy())).unwrap_or_default();
+                    !last_rollback_dirs.contains(&par)
+                });
+            }
             stats.files_restored += extra_restored.len() as u64;
         }
         let ev = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -730,7 +742,7 @@ where
             };
             if tampered {
                 let frozen_pids = if cfg.freeze_offenders {
-                    freeze_locking_processes(std::slice::from_ref(&path))
+                    freeze_locking_processes(std::slice::from_ref(&path), &enrolled_at)
                 } else {
                     Vec::new()
                 };
@@ -765,7 +777,34 @@ where
             }
         }
 
-        // 2. Suspicious Rename / Ransomware Extension Detection (bounded against flood DoS).
+        // 2. Suspicious Rename / Ransomware Extension Detection (known AND unseen appended extensions).
+        if let FsRawEvent::RenamedOld(ref old_p) = ev
+            && let Some(entry) = index.get(&norm)
+        {
+            pending_rename_old = Some((now, old_p.clone(), entry.clone()));
+        }
+        if let FsRawEvent::RenamedNew(ref new_p) = ev
+            && let Some((ts, old_p, old_entry)) = pending_rename_old.take()
+            && now.duration_since(ts) <= Duration::from_secs(2)
+        {
+            let old_name = old_p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let new_name = new_p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let appended_ext = !old_name.is_empty()
+                && new_name.starts_with(&format!("{old_name}."))
+                && !new_name.ends_with(".tmp")
+                && !new_name.ends_with(".bak")
+                && !new_name.ends_with(".old");
+            if appended_ext {
+                if renamed_targets.len() > MAX_TRACKED_RANSOM_FILES {
+                    renamed_targets.clear();
+                }
+                renamed_targets.insert(norm.clone(), (old_p, old_entry));
+                if suspected_ransom_files.len() < MAX_TRACKED_RANSOM_FILES {
+                    suspected_ransom_files.insert(new_p.clone());
+                }
+                rename_hits.push_back((now, new_p.clone()));
+            }
+        }
         if let FsRawEvent::RenamedNew(ref new_p) | FsRawEvent::Added(ref new_p) = ev
             && is_ransomware_extension(new_p)
         {
@@ -780,27 +819,39 @@ where
             delete_hits.push_back((now, path.clone()));
         }
 
-        // 3. High-Entropy Overwrite, Magic-Byte Corruption (even low-entropy XOR!), & Text Corruption Check,
-        //    plus live backup enrollment of newly created clean user documents while the guard is running.
+        // 3. High-Entropy Overwrite, Magic-Byte Corruption (even low-entropy XOR!), Zero-Byte Truncation,
+        //    Text Corruption, Renamed-Target Encryption, & Live Enrollment of Clean New Documents.
         if matches!(ev, FsRawEvent::Modified(_) | FsRawEvent::Added(_)) {
-            if let Some(baseline) = index.get(&norm) {
-                if let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
-                    && !bytes.is_empty()
-                {
-                    let new_ent = shannon_entropy(&bytes);
-                    let entropy_spike = baseline.baseline_entropy < 6.2
-                        && new_ent >= 7.2
-                        && (new_ent - baseline.baseline_entropy) >= 1.5;
-                    // Catches in-place encryption of structured docs (.docx/.pdf/.png/.jpg) at ANY entropy.
-                    let magic_corrupted = has_corrupted_structured_magic(&path, &bytes);
-                    let text_corrupted = baseline.baseline_entropy < 6.0 && has_corrupted_text_payload(&path, &bytes);
-                    if entropy_spike || magic_corrupted || text_corrupted {
+            let tracked = index
+                .get(&norm)
+                .map(|b| (path.as_path(), b))
+                .or_else(|| renamed_targets.get(&norm).map(|(orig_p, b)| (orig_p.as_path(), b)));
+            if let Some((orig_path, baseline)) = tracked {
+                if let Ok(mut bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES) {
+                    if bytes.is_empty() && baseline.file_size >= 64 {
+                        // Re-check once after 25ms to distinguish normal truncate-then-write saves from 0-byte wipers.
+                        thread::sleep(Duration::from_millis(25));
+                        if let Ok(retry) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES) {
+                            bytes = retry;
+                        }
+                    }
+                    let truncated_to_zero = bytes.is_empty() && baseline.file_size >= 64;
+                    let (entropy_spike, magic_corrupted, text_corrupted, new_ent) = if truncated_to_zero {
+                        (false, false, false, 0.0)
+                    } else {
+                        let e = shannon_entropy(&bytes);
+                        let sp = baseline.baseline_entropy < 6.2
+                            && e >= 7.2
+                            && (e - baseline.baseline_entropy) >= 1.5;
+                        let mc = has_corrupted_structured_magic(orig_path, &bytes);
+                        let tc = baseline.baseline_entropy < 6.0 && has_corrupted_text_payload(orig_path, &bytes);
+                        (sp, mc, tc, e)
+                    };
+                    if truncated_to_zero || entropy_spike || magic_corrupted || text_corrupted {
                         let parent_norm = path
                             .parent()
                             .map(|p| normalize_path_str(&p.to_string_lossy()))
                             .unwrap_or_default();
-                        // During a 15s post-incident grace window scoped to the affected folder(s),
-                        // immediately restore additional files encrypted by a still-running slow encryptor.
                         if cfg.auto_rollback
                             && now.duration_since(last_rollback) < Duration::from_secs(15)
                             && last_rollback_dirs.contains(&parent_norm)
@@ -812,7 +863,8 @@ where
                         } else {
                             entropy_hits.push_back((now, path.clone()));
                         }
-                    } else if new_ent < 6.5
+                    } else if index.contains_key(&norm)
+                        && new_ent < 6.5
                         && entropy_hits.is_empty()
                         && rename_hits.is_empty()
                         && delete_hits.is_empty()
@@ -827,9 +879,17 @@ where
             } else if is_protected_document(&path)
                 && !is_canary_path(&path)
                 && !is_ransomware_extension(&path)
-                && entropy_hits.is_empty()
-                && rename_hits.is_empty()
-                && delete_hits.is_empty()
+                && {
+                    let par = path.parent().map(|d| normalize_path_str(&d.to_string_lossy())).unwrap_or_default();
+                    let dir_busy = entropy_hits
+                        .iter()
+                        .chain(rename_hits.iter())
+                        .chain(delete_hits.iter())
+                        .any(|(_, p)| {
+                            p.parent().map(|d| normalize_path_str(&d.to_string_lossy())).unwrap_or_default() == par
+                        });
+                    !dir_busy
+                }
                 && let Ok(bytes) = read_bounded_head(&path, MAX_ENTROPY_PROBE_BYTES)
                 && !bytes.is_empty()
                 && !has_corrupted_structured_magic(&path, &bytes)
@@ -842,6 +902,7 @@ where
                 && let Ok(Some(new_entry)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
             {
                 stats.files_backed_up += 1;
+                enrolled_at.insert(norm.clone(), now);
                 index.insert(norm, new_entry);
             }
         }
@@ -898,7 +959,11 @@ where
         };
 
         if let Some((rule_id, detail, affected)) = burst_hit {
-            let frozen_pids = if cfg.freeze_offenders { freeze_locking_processes(&affected) } else { Vec::new() };
+            let frozen_pids = if cfg.freeze_offenders {
+                freeze_locking_processes(&affected, &enrolled_at)
+            } else {
+                Vec::new()
+            };
             let (restored, removed) = if cfg.auto_rollback {
                 perform_rollback(vault, &suspected_ransom_files, &mut recently_restored)
             } else {
@@ -1052,27 +1117,39 @@ pub fn find_locking_pids(_paths: &[PathBuf]) -> Vec<(u32, String)> {
     Vec::new()
 }
 
-fn freeze_locking_processes(paths: &[PathBuf]) -> Vec<u32> {
+fn freeze_locking_processes(paths: &[PathBuf], enrolled_at: &HashMap<String, Instant>) -> Vec<u32> {
     let mut candidates: HashMap<u32, String> = find_locking_pids(paths).into_iter().collect();
 
-    // Fuse Microsoft-Windows-Kernel-File ETW issuing-PID attribution (catches fast-closing ransomware).
-    let mut etw_pids = Vec::new();
+    // Fuse Microsoft-Windows-Kernel-File ETW issuing-PID attribution strictly AFTER clean document
+    // enrollment (+300ms margin) and requiring >= 3 affected files (or >= 1 for canary tripwire)
+    // so an innocent app that saved a clean file shortly before ransomware hit is NEVER frozen.
+    let mut etw_counts: HashMap<u32, usize> = HashMap::new();
+    let min_hits = if paths.len() >= 3 { 3 } else { 1 };
     for p in paths {
-        if let Some(pid) = crate::etw::lookup_recent_file_pid(p, 10)
-            && !candidates.contains_key(&pid) {
-                etw_pids.push(pid);
-            }
+        let norm = normalize_path_str(&p.to_string_lossy());
+        let min_time = enrolled_at.get(&norm).map(|&t| t + Duration::from_millis(300));
+        if let Some(pid) =
+            crate::etw::lookup_recent_file_pid_after(p, Duration::from_secs(3), min_time)
+            && !candidates.contains_key(&pid)
+        {
+            *etw_counts.entry(pid).or_insert(0) += 1;
+        }
     }
-    if !etw_pids.is_empty()
-        && let Ok(procs) = crate::behavior::snapshot_processes() {
-            for proc_info in procs {
-                if etw_pids.contains(&proc_info.pid) {
-                    candidates
-                        .entry(proc_info.pid)
-                        .or_insert(proc_info.exe_name);
-                }
+    let qualified_etw: Vec<u32> = etw_counts
+        .into_iter()
+        .filter_map(|(pid, cnt)| (cnt >= min_hits).then_some(pid))
+        .collect();
+    if !qualified_etw.is_empty()
+        && let Ok(procs) = crate::behavior::snapshot_processes()
+    {
+        for proc_info in procs {
+            if qualified_etw.contains(&proc_info.pid) {
+                candidates
+                    .entry(proc_info.pid)
+                    .or_insert(proc_info.exe_name);
             }
         }
+    }
 
     let mut frozen = Vec::new();
     for (pid, name) in candidates {

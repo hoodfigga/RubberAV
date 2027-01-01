@@ -147,38 +147,53 @@ pub(crate) fn decode_task_xml_bytes(raw: &[u8]) -> String {
 }
 
 /// Rolling bounded cache mapping normalized file paths (or basenames) from `Microsoft-Windows-Kernel-File`
-/// ETW events to the issuing `(pid, epoch_secs)`—solving `ReadDirectoryChangesW`'s missing-PID gap.
-static FILE_PID_CACHE: OnceLock<Mutex<HashMap<String, (u32, u64)>>> = OnceLock::new();
+/// ETW events to the issuing `(pid, Instant)`—solving `ReadDirectoryChangesW`'s missing-PID gap.
+static FILE_PID_CACHE: OnceLock<Mutex<HashMap<String, (u32, std::time::Instant)>>> = OnceLock::new();
 
 pub fn record_recent_file_pid(path_or_name: &str, pid: u32) {
     if pid <= 4 || path_or_name.is_empty() {
         return;
     }
     let key = path_or_name.to_ascii_lowercase();
-    let now = now_epoch_secs();
+    let now = std::time::Instant::now();
     let map = FILE_PID_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() > 4096 {
-        guard.retain(|_, &mut (_, ts)| now.saturating_sub(ts) <= 30);
+        guard.retain(|_, &mut (_, ts)| now.duration_since(ts) <= std::time::Duration::from_secs(30));
     }
     guard.insert(key, (pid, now));
 }
 
 /// Looks up the most recent issuing PID recorded for `path` (exact or basename match within `max_age_secs`).
 pub fn lookup_recent_file_pid(path: &Path, max_age_secs: u64) -> Option<u32> {
-    let now = now_epoch_secs();
+    lookup_recent_file_pid_after(path, std::time::Duration::from_secs(max_age_secs), None)
+}
+
+/// Looks up the most recent issuing PID recorded for `path` strictly after `min_time` (prevents
+/// blaming an innocent creator process that saved the clean document shortly before ransomware struck).
+pub fn lookup_recent_file_pid_after(
+    path: &Path,
+    max_age: std::time::Duration,
+    min_time: Option<std::time::Instant>,
+) -> Option<u32> {
+    let now = std::time::Instant::now();
     let map = FILE_PID_CACHE.get()?;
     let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = |ts: std::time::Instant| {
+        now.duration_since(ts) <= max_age && min_time.is_none_or(|mt| ts > mt)
+    };
     let full = path.to_string_lossy().to_ascii_lowercase();
     if let Some(&(pid, ts)) = guard.get(&full)
-        && now.saturating_sub(ts) <= max_age_secs {
-            return Some(pid);
-        }
+        && fresh(ts)
+    {
+        return Some(pid);
+    }
     if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
         && let Some(&(pid, ts)) = guard.get(&name)
-            && now.saturating_sub(ts) <= max_age_secs {
-                return Some(pid);
-            }
+        && fresh(ts)
+    {
+        return Some(pid);
+    }
     None
 }
 

@@ -668,10 +668,10 @@ fn collect_thread_start_addresses(target_pid: u32) -> HashSet<usize> {
     out
 }
 
-/// Detects MZ-stomped reflective PEs (`PE\0\0` + valid COFF Machine/Sections/OptionalHeader magic)
-/// within the first 1 KiB of an unbacked executable memory region.
+/// Detects MZ-stomped OR bootstrap-prefixed (Donut/sRDI/UDRL) reflective PEs (`PE\0\0` + valid
+/// COFF Machine/Sections/OptionalHeader magic) anywhere within the first 64 KiB of an unbacked exec region.
 fn has_stomped_pe_header(buf: &[u8]) -> bool {
-    let max_off = buf.len().saturating_sub(28).min(0x400);
+    let max_off = buf.len().saturating_sub(28).min(64 * 1024);
     let mut off = 0x40usize;
     while off <= max_off {
         if &buf[off..off + 4] == b"PE\0\0" {
@@ -693,7 +693,7 @@ fn has_stomped_pe_header(buf: &[u8]) -> bool {
 }
 
 /// Detects universal position-independent Windows shellcode opcodes inside unbacked exec memory:
-/// x64 PEB walk (`gs:[0x60]`), x86 PEB walk (`fs:[0x30]`), and direct x64 syscall stubs.
+/// x64 PEB walk (`gs:[0x60]`), x86 PEB walk (`fs:[0x30]`), and direct/indirect x64 syscall stubs.
 fn detect_shellcode_primitive(buf: &[u8]) -> Option<&'static str> {
     let scan = &buf[..buf.len().min(64 * 1024)];
     for i in 0..scan.len() {
@@ -723,12 +723,17 @@ fn detect_shellcode_primitive(buf: &[u8]) -> Option<&'static str> {
         if rem.len() >= 6 && rem[..6] == [0x64, 0xA1, 0x30, 0x00, 0x00, 0x00] {
             return Some("x86 PEB walk fs:[0x30]");
         }
-        // Direct x64 syscall stub (`mov r10, rcx; mov eax, ssn; syscall`): `4C 8B D1 B8 ?? ?? 00 00 0F 05`
-        if rem.len() >= 10
-            && rem[0..4] == [0x4C, 0x8B, 0xD1, 0xB8]
-            && rem[6..10] == [0x00, 0x00, 0x0F, 0x05]
-        {
-            return Some("x64 direct syscall stub");
+        // Direct or indirect x64 syscall stub (`mov r10, rcx; mov eax, ssn; syscall | jmp reg/[rip+...]`).
+        if rem.len() >= 10 && rem[0..4] == [0x4C, 0x8B, 0xD1, 0xB8] && rem[6..8] == [0x00, 0x00] {
+            let tail = &rem[8..rem.len().min(24)];
+            if tail.windows(2).any(|w| w == [0x0F, 0x05]) {
+                return Some("x64 direct syscall stub");
+            }
+            if tail.windows(3).any(|w| w[0] == 0x41 && w[1] == 0xFF && (0xE0..=0xE7).contains(&w[2]))
+                || tail.windows(2).any(|w| w[0] == 0xFF && ((0xE0..=0xE7).contains(&w[1]) || w[1] == 0x25))
+            {
+                return Some("x64 indirect syscall trampoline");
+            }
         }
     }
     None
@@ -765,5 +770,10 @@ mod mem_tests {
         let mut f2 = Vec::new();
         evaluate_private_exec_region(0x2000_0000, "RWX", &sc, &SignatureDb::built_in(), &mut f2);
         assert!(f2.iter().any(|f| f.rule_id == "MEM.UNBACKED_SHELLCODE_STUB"));
+
+        let ind = [0x4Cu8, 0x8B, 0xD1, 0xB8, 0x18, 0x00, 0x00, 0x00, 0x41, 0xFF, 0xE3];
+        let mut f3 = Vec::new();
+        evaluate_private_exec_region(0x3000_0000, "RX", &ind, &SignatureDb::built_in(), &mut f3);
+        assert!(f3.iter().any(|f| f.rule_id == "MEM.UNBACKED_SHELLCODE_STUB"));
     }
 }

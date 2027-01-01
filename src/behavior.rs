@@ -528,6 +528,13 @@ fn evaluate_command_line(
     {
         push("BEH.LOLBIN_RUNDLL32_JS", 75, "rundll32 inline JavaScript / RunHTMLApplication execution", Some("T1218.011"));
     }
+    if matches!(exe_lower, "regsvr32.exe" | "rundll32.exe")
+        && ["\\users\\public\\", "\\temp\\", "\\tmp\\", "\\downloads\\", "\\appdata\\roaming\\"]
+            .iter()
+            .any(|z| lower.contains(z))
+    {
+        push("BEH.LOLBIN_DROPZONE_DLL", 70, "regsvr32/rundll32 loading DLL/payload from user-writable drop zone", Some("T1218.010"));
+    }
     if (exe_lower == "bitsadmin.exe" || lower.contains("bitsadmin"))
         && lower.contains("/transfer")
         && (lower.contains("http://") || lower.contains("https://"))
@@ -568,9 +575,11 @@ fn evaluate_command_line(
         }
     }
 
-    // 5. Security / Defender / RubberAV tampering & event-log clearing.
+    // 5. Security / Defender / Firewall / RubberAV tampering & event-log clearing.
     let av_tamper = (lower.contains("set-mppreference") && lower.contains("disablerealtimemonitoring"))
         || (lower.contains("add-mppreference") && lower.contains("exclusionpath"))
+        || (lower.contains("set-netfirewallprofile") && lower.contains("false"))
+        || lower.contains("clear-eventlog")
         || (lower.contains("amsiutils") && lower.contains("failed") && lower.contains("amsiinit"))
         || ((lower.contains("sc ") || lower.contains("sc.exe"))
             && (lower.contains(" stop ") || lower.contains(" delete ") || lower.contains(" disabled"))
@@ -1150,7 +1159,7 @@ impl BehaviorMonitor {
                     .name("rubber-reg-watch".to_string())
                     .spawn(move || {
                         let _ = crate::hardening::harden_current_thread_dacl();
-                        watch_registry_run_key(root_raw, &label, &sub, val_filter, stop_event, stop_r, cb_r)
+                        watch_registry_run_key(root_raw, &label, &sub, val_filter, false, stop_event, stop_r, cb_r)
                     })
                     .map_err(|e| format!("Failed to spawn registry monitor: {e}"))?;
                 reg_threads.push(handle);
@@ -1326,11 +1335,13 @@ where
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn watch_registry_run_key<F>(
     root_raw: usize,
     key_display: &str,
     subkey: &str,
     value_filter: Option<&str>,
+    audit_existing_malicious: bool,
     stop_event: usize,
     stop_flag: Arc<AtomicBool>,
     on_alert: Arc<F>,
@@ -1412,18 +1423,21 @@ where
         read_registry_run_values(root, subkey)
     };
     let mut changes = 0u64;
-    if created_later {
+    if created_later || audit_existing_malicious {
         let current = read_registry_run_values(root, subkey);
         for (name, val) in &current {
             if value_filter.is_some_and(|req| !name.eq_ignore_ascii_case(req)) {
                 continue;
             }
-            changes += 1;
-            on_alert(evaluate_persistence_entry(&PersistenceEntry {
+            let alert = evaluate_persistence_entry(&PersistenceEntry {
                 key_path: key_display.to_string(),
                 value_name: name.clone(),
                 value_data: val.clone(),
-            }));
+            });
+            if created_later || alert.severity == Severity::Malicious {
+                changes += 1;
+                on_alert(alert);
+            }
         }
         baseline = current;
     }
@@ -1771,31 +1785,20 @@ fn watch_hkey_users_hotplug<F>(
 where
     F: Fn(BehaviorAlert) + Send + Sync + 'static,
 {
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Registry::{
-        RegNotifyChangeKeyValue, HKEY_USERS, REG_NOTIFY_CHANGE_NAME,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects,
-    };
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Registry::HKEY_USERS;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-    let hku_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if hku_event.is_null() {
-        return 0;
-    }
     let mut children: Vec<JoinHandle<u64>> = Vec::new();
     while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(hku_event) };
-        let _ = unsafe { RegNotifyChangeKeyValue(HKEY_USERS, 0, REG_NOTIFY_CHANGE_NAME, hku_event, 1) };
-        // Windows does not always signal RegNotifyChangeKeyValue on virtual root HKEY_USERS for
-        // RegLoadKey hive mounts, so combine event wait with a lightweight 750ms check.
-        let handles: [HANDLE; 2] = [hku_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 750) };
-        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
+        let wait = unsafe { WaitForSingleObject(stop_event as HANDLE, 500) };
+        if wait == WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        for sid in loaded_user_sid_hives() {
+        let live = loaded_user_sid_hives();
+        let live_set: HashSet<&str> = live.iter().map(String::as_str).collect();
+        watched_sids.retain(|s| live_set.contains(s.as_str()));
+        for sid in live {
             if !watched_sids.insert(sid.clone()) {
                 continue;
             }
@@ -1808,7 +1811,7 @@ where
                     .name("rubber-reg-dyn".to_string())
                     .spawn(move || {
                         let _ = crate::hardening::harden_current_thread_dacl();
-                        watch_registry_run_key(HKEY_USERS as usize, &label, &full_sub, None, stop_event, s, cb)
+                        watch_registry_run_key(HKEY_USERS as usize, &label, &full_sub, None, true, stop_event, s, cb)
                     })
                 {
                     children.push(h);
@@ -1827,6 +1830,7 @@ where
                         &env_lbl,
                         &env_sub,
                         Some("UserInitMprLogonScript"),
+                        true,
                         stop_event,
                         s,
                         cb,
@@ -1850,7 +1854,6 @@ where
             }
         }
     }
-    unsafe { CloseHandle(hku_event) };
     children.into_iter().filter_map(|h| h.join().ok()).sum()
 }
 
@@ -1976,15 +1979,21 @@ where
                     recent.retain(|_, &mut ts| now.saturating_sub(ts) <= 10);
                 }
                 if recent.get(&key).is_none_or(|&ts| now.saturating_sub(ts) >= 2) {
-                    recent.insert(key, now);
                     let full = tasks_dir.join(&rel);
-                    let raw = std::fs::read(&full).or_else(|_| {
-                        thread::sleep(Duration::from_millis(60));
-                        std::fs::read(&full)
-                    });
-                    if let Ok(bytes) = raw {
+                    let raw = std::fs::read(&full)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| {
+                            thread::sleep(Duration::from_millis(80));
+                            std::fs::read(&full).ok().filter(|b| !b.is_empty())
+                        });
+                    if let Some(bytes) = raw {
                         let xml = crate::etw::decode_task_xml_bytes(&bytes);
-                        for action in crate::etw::parse_scheduled_task_xml(&xml) {
+                        let actions = crate::etw::parse_scheduled_task_xml(&xml);
+                        if !actions.is_empty() {
+                            recent.insert(key, now);
+                        }
+                        for action in actions {
                             let mut alert = evaluate_persistence_entry(&PersistenceEntry {
                                 key_path: format!("ScheduledTask\\{rel}"),
                                 value_name: rel.clone(),

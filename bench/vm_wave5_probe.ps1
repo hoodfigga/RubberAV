@@ -424,26 +424,39 @@ function Make-DocsSet([string]$Dir, [int]$TxtRepeat = 400) {
     return $hashes
 }
 
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+function Invoke-RansomChild([string]$Code) {
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Code))
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-EncodedCommand',$enc -PassThru -WindowStyle Hidden
+    $exited = $p.WaitForExit(3000)
+    $frozen = $false
+    if (-not $exited) {
+        try {
+            $gp = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
+            if ($gp -and ($gp.Threads | Where-Object { $_.WaitReason -eq 'Suspended' })) { $frozen = $true }
+        } catch {}
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+    return $frozen
+}
 
 # 4C-1: LockBit/Akira partial/intermittent encryption (ONLY first 64 bytes of 20+ KiB docs encrypted!)
 $dirPart = Join-Path $DocsBase 'Wave5RwPartial64'
 $hPart = Make-DocsSet $dirPart -TxtRepeat 400
 Restart-Service -Name 'RubberAV' -Force; Start-Sleep -Seconds 5
 $rwB1 = [int64]((Read-SvcStatus)['ransomware_alerts'])
-$head64 = New-Object byte[] 64
-foreach ($p in @($hPart.Keys)) {
-    $b = [IO.File]::ReadAllBytes($p)
-    $rng.GetBytes($head64)
-    [Array]::Copy($head64, 0, $b, 0, 64)
-    [IO.File]::WriteAllBytes($p, $b)
+$fz1 = Invoke-RansomChild @"
+`$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+`$h64 = New-Object byte[] 64
+Get-ChildItem '$dirPart' -File | Where-Object { `$_.Name -notlike '*canary*' } | ForEach-Object {
+    `$b = [IO.File]::ReadAllBytes(`$_.FullName); `$rng.GetBytes(`$h64); [Array]::Copy(`$h64,0,`$b,0,64); [IO.File]::WriteAllBytes(`$_.FullName,`$b)
 }
+"@
 Start-Sleep -Seconds 4
 $rwA1 = [int64]((Read-SvcStatus)['ransomware_alerts'])
 $ok1 = 0; $fail1 = @()
 foreach ($kv in $hPart.GetEnumerator()) { if ((Get-Sha256 $kv.Key) -eq $kv.Value) { $ok1++ } else { $fail1 += [IO.Path]::GetFileName($kv.Key) } }
 $report.tier4c_ransomware_structural += [ordered]@{
-    scenario = 'w5_rw_01_partial_head64_encrypt'; total = $hPart.Count; restored = $ok1; alerts_delta = ($rwA1 - $rwB1); failed = $fail1
+    scenario = 'w5_rw_01_partial_head64_encrypt'; total = $hPart.Count; restored = $ok1; alerts_delta = ($rwA1 - $rwB1); offender_frozen = $fz1; failed = $fail1
 }
 
 # 4C-2: MIME 76-char line-wrapped Base64-encoded ciphertext ransomware (entropy ~5.98, valid UTF-8, has newlines!)
@@ -451,18 +464,19 @@ $dirB64 = Join-Path $DocsBase 'Wave5RwMimeB64'
 $hB64 = Make-DocsSet $dirB64 -TxtRepeat 40
 Restart-Service -Name 'RubberAV' -Force; Start-Sleep -Seconds 5
 $rwB2 = [int64]((Read-SvcStatus)['ransomware_alerts'])
-$rawCipher = New-Object byte[] 3072
-foreach ($p in @($hB64.Keys)) {
-    $rng.GetBytes($rawCipher)
-    $b64Txt = [Convert]::ToBase64String($rawCipher, [Base64FormattingOptions]::InsertLineBreaks)
-    [IO.File]::WriteAllText($p, $b64Txt)
+$fz2 = Invoke-RansomChild @"
+`$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+`$raw = New-Object byte[] 3072
+Get-ChildItem '$dirB64' -File | Where-Object { `$_.Name -notlike '*canary*' } | ForEach-Object {
+    `$rng.GetBytes(`$raw); [IO.File]::WriteAllText(`$_.FullName, [Convert]::ToBase64String(`$raw, [Base64FormattingOptions]::InsertLineBreaks))
 }
+"@
 Start-Sleep -Seconds 4
 $rwA2 = [int64]((Read-SvcStatus)['ransomware_alerts'])
 $ok2 = 0; $fail2 = @()
 foreach ($kv in $hB64.GetEnumerator()) { if ((Get-Sha256 $kv.Key) -eq $kv.Value) { $ok2++ } else { $fail2 += [IO.Path]::GetFileName($kv.Key) } }
 $report.tier4c_ransomware_structural += [ordered]@{
-    scenario = 'w5_rw_02_mime_base64_ransom'; total = $hB64.Count; restored = $ok2; alerts_delta = ($rwA2 - $rwB2); failed = $fail2
+    scenario = 'w5_rw_02_mime_base64_ransom'; total = $hB64.Count; restored = $ok2; alerts_delta = ($rwA2 - $rwB2); offender_frozen = $fz2; failed = $fail2
 }
 
 # 4C-3: Newly created user documents WHILE RubberAV is already running (NO service restart before attack!)
@@ -470,17 +484,19 @@ $dirLive = Join-Path $DocsBase 'Wave5RwLiveCreated'
 $hLive = Make-DocsSet $dirLive -TxtRepeat 40
 Start-Sleep -Seconds 2 # User writes new docs, does NOT restart Windows/service!
 $rwB3 = [int64]((Read-SvcStatus)['ransomware_alerts'])
-$encBuf = New-Object byte[] 4096
-foreach ($p in @($hLive.Keys)) {
-    $rng.GetBytes($encBuf)
-    [IO.File]::WriteAllBytes($p, $encBuf)
+$fz3 = Invoke-RansomChild @"
+`$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+`$enc = New-Object byte[] 4096
+Get-ChildItem '$dirLive' -File | Where-Object { `$_.Name -notlike '*canary*' } | ForEach-Object {
+    `$rng.GetBytes(`$enc); [IO.File]::WriteAllBytes(`$_.FullName, `$enc)
 }
+"@
 Start-Sleep -Seconds 4
 $rwA3 = [int64]((Read-SvcStatus)['ransomware_alerts'])
 $ok3 = 0; $fail3 = @()
 foreach ($kv in $hLive.GetEnumerator()) { if ((Get-Sha256 $kv.Key) -eq $kv.Value) { $ok3++ } else { $fail3 += [IO.Path]::GetFileName($kv.Key) } }
 $report.tier4c_ransomware_structural += [ordered]@{
-    scenario = 'w5_rw_03_live_created_no_restart'; total = $hLive.Count; restored = $ok3; alerts_delta = ($rwA3 - $rwB3); failed = $fail3
+    scenario = 'w5_rw_03_live_created_no_restart'; total = $hLive.Count; restored = $ok3; alerts_delta = ($rwA3 - $rwB3); offender_frozen = $fz3; failed = $fail3
 }
 
 # ============================================================================
