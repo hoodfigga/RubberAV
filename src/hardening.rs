@@ -407,28 +407,36 @@ pub(crate) fn harden_service_handle_dacl(
 }
 
 #[cfg(windows)]
+fn deny_target_sid(user_sid: &str) -> &str {
+    // Under LOCAL SYSTEM (S-1-5-18), denying SY would conflict with (A;;GA;;;SY); deny Admins instead.
+    if user_sid == "S-1-5-18" { "BA" } else { user_sid }
+}
+
+#[cfg(windows)]
 pub fn harden_current_process_dacl() -> Result<(), String> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let user_sid = current_user_sid_string()?;
-    // DENY 0x000D0BFF to current user: TERMINATE|CREATE_THREAD|SET_SESSIONID|VM_OP|VM_READ|VM_WRITE|
+    let deny_sid = deny_target_sid(&user_sid);
+    // DENY 0x000D0BFF: TERMINATE|CREATE_THREAD|SET_SESSIONID|VM_OP|VM_READ|VM_WRITE|
     // DUP_HANDLE|CREATE_PROCESS|SET_QUOTA|SET_INFO|SUSPEND_RESUME|DELETE|WRITE_DAC|WRITE_OWNER.
     // `(A;;RC;;;OW)` overrides Windows' implicit Owner `WRITE_DAC` right (closes DACL-reset bypass).
-    // ALLOW SYSTEM Full Control (clean OS shutdown) and READ_CONTROL|SYNCHRONIZE|QUERY_INFO|QUERY_LIMITED (0x00121400).
+    // ALLOW SYSTEM Full Control (clean OS/SCM shutdown) and query-only (0x00121400) for Everyone.
     let sddl = format!(
-        "D:P(D;;0x000D0BFF;;;{user_sid})(A;;RC;;;OW)(A;;GA;;;SY)(A;;0x00121400;;;{user_sid})(A;;0x00121400;;;WD)"
+        "D:P(D;;0x000D0BFF;;;{deny_sid})(A;;RC;;;OW)(A;;GA;;;SY)(A;;0x00121400;;;WD)"
     );
     apply_kernel_object_dacl(unsafe { GetCurrentProcess() }, &sddl, "process")
 }
 
 #[cfg(windows)]
 fn thread_dacl_sddl(user_sid: &str) -> String {
+    let deny_sid = deny_target_sid(user_sid);
     // DENY 0x000D073B: TERMINATE|SUSPEND_RESUME|GET_CONTEXT|SET_CONTEXT|SET_INFO|IMPERSONATE|
     // DIRECT_IMPERSONATION|SET_LIMITED_INFO|DELETE|WRITE_DAC|WRITE_OWNER.
     // `(A;;RC;;;OW)` strips Windows' implicit Owner `WRITE_DAC` right on the thread object too.
-    // ALLOW SYSTEM Full Control and READ_CONTROL|SYNCHRONIZE|QUERY_INFO|QUERY_LIMITED (0x00120840).
+    // ALLOW SYSTEM Full Control and query-only (0x00120840) for Everyone.
     format!(
-        "D:P(D;;0x000D073B;;;{user_sid})(A;;RC;;;OW)(A;;GA;;;SY)(A;;0x00120840;;;{user_sid})(A;;0x00120840;;;WD)"
+        "D:P(D;;0x000D073B;;;{deny_sid})(A;;RC;;;OW)(A;;GA;;;SY)(A;;0x00120840;;;WD)"
     )
 }
 
@@ -552,6 +560,53 @@ fn enable_process_mitigations() -> usize {
 mod self_prot_tests {
     use super::*;
 
+    struct RevertGuard;
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            unsafe {
+                windows_sys::Win32::Security::RevertToSelf();
+            }
+        }
+    }
+
+    fn drop_thread_debug_privilege() -> RevertGuard {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LookupPrivilegeValueW, SecurityImpersonation,
+            LUID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } != 0 {
+            let mut tok: HANDLE = null_mut();
+            if unsafe {
+                OpenThreadToken(
+                    GetCurrentThread(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    1,
+                    &mut tok,
+                )
+            } != 0
+                && !tok.is_null()
+            {
+                let mut luid = LUID { LowPart: 0, HighPart: 0 };
+                let priv_w = to_wide_str("SeDebugPrivilege");
+                if unsafe { LookupPrivilegeValueW(null_mut(), priv_w.as_ptr(), &mut luid) } != 0 {
+                    let tp = TOKEN_PRIVILEGES {
+                        PrivilegeCount: 1,
+                        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: 0 }],
+                    };
+                    unsafe {
+                        AdjustTokenPrivileges(tok, 0, &tp, 0, null_mut(), null_mut());
+                    }
+                }
+                unsafe { CloseHandle(tok) };
+            }
+        }
+        RevertGuard
+    }
+
     #[test]
     fn process_and_thread_dacls_block_tampering_while_allowing_query() {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
@@ -566,6 +621,12 @@ mod self_prot_tests {
 
         let pid = unsafe { GetCurrentProcessId() };
         harden_current_process_dacl().expect("harden_current_process_dacl should succeed");
+        let tid = unsafe { GetCurrentThreadId() };
+        harden_current_thread_dacl().expect("harden_current_thread_dacl should succeed");
+
+        // Elevated shells may hold SeDebugPrivilege, which bypasses all user-mode process/thread DACLs.
+        // Drop it on this test thread only so OpenProcess/OpenThread exercise the real kernel DACL.
+        let _guard = drop_thread_debug_privilege();
 
         for right in [
             PROCESS_TERMINATE,
@@ -583,9 +644,6 @@ mod self_prot_tests {
         let q = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         assert!(!q.is_null(), "Query limited info must remain allowed for Task Manager/OS");
         unsafe { CloseHandle(q) };
-
-        let tid = unsafe { GetCurrentThreadId() };
-        harden_current_thread_dacl().expect("harden_current_thread_dacl should succeed");
 
         for right in [THREAD_TERMINATE, THREAD_SUSPEND_RESUME, THREAD_SET_CONTEXT, WRITE_DAC] {
             let ht = unsafe { OpenThread(right, 0, tid) };

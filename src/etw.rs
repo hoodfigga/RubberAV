@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use crate::behavior::{evaluate_persistence_entry, snapshot_processes, BehaviorAlert, PersistenceEntry};
+use crate::behavior::{
+    evaluate_persistence_entry, evaluate_process, snapshot_processes, BehaviorAlert,
+    PersistenceEntry, ProcessInfo,
+};
 use crate::network::evaluate_domain;
 use crate::script::analyze_script_content;
 use crate::util::{now_epoch_secs, score_findings, to_wide_str};
@@ -131,7 +134,7 @@ pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
 }
 
 /// Decodes Windows Scheduled Task XML (which is commonly UTF-16LE with BOM or UTF-8).
-fn decode_task_xml_bytes(raw: &[u8]) -> String {
+pub(crate) fn decode_task_xml_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let u16s: Vec<u16> = raw[2..]
             .as_chunks::<2>().0.iter()
@@ -358,17 +361,24 @@ pub fn evaluate_etw_event(
             "ETW.EVENTLOG_CLEARED", 75,
             "Windows event log channel was cleared (defense evasion / anti-forensics)", "T1070.001",
         )),
-        ("taskscheduler", 106 | 140) => [
-            "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
-            "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\roaming\\",
-        ]
-        .iter()
-        .any(|k| lower.contains(k))
-        .then(|| etw_rule_alert(
-            "etw_taskscheduler", pid, format!("Suspicious Scheduled Task Registered (pid={pid})"), preview,
-            "ETW.TASK_PERSISTENCE", 70,
-            "TaskScheduler registered/updated task invoking script host or drop-zone payload", "T1053.005",
-        )),
+        ("taskscheduler", 106 | 140) => {
+            // Event 106/140 payloads often contain only `TaskName=\Foo` without the `/tr` action;
+            // safely inspect the task's XML file on disk under `C:\Windows\System32\Tasks` as well.
+            if let Some(alert) = inspect_registered_task_from_etw(pid, text_payload) {
+                return Some(alert);
+            }
+            [
+                "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+                "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\roaming\\",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            .then(|| etw_rule_alert(
+                "etw_taskscheduler", pid, format!("Suspicious Scheduled Task Registered (pid={pid})"), preview,
+                "ETW.TASK_PERSISTENCE", 70,
+                "TaskScheduler registered/updated task invoking script host or drop-zone payload", "T1053.005",
+            ))
+        }
         ("dns_client", 3008 | 3020) => {
             let candidate = text_payload
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
@@ -422,6 +432,7 @@ pub struct EtwSensorHandle {
     session_name: String,
     trace_handle: u64,
     thread: Option<JoinHandle<()>>,
+    kernel_proc_session: Option<(String, u64, JoinHandle<()>)>,
 }
 
 impl EtwSensorHandle {
@@ -438,6 +449,10 @@ impl EtwSensorHandle {
             }
             stop_etw_session(&self.session_name, self.trace_handle);
             self.trace_handle = 0;
+            if let Some((kp_name, kp_handle, kp_thread)) = self.kernel_proc_session.take() {
+                stop_etw_session(&kp_name, kp_handle);
+                let _ = kp_thread.join();
+            }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -475,7 +490,7 @@ where
     // Kernel-Audit-API-Calls, DNS-Client, Backup, Audit-CVE, Eventlog, TaskScheduler.
     const PROVIDERS: &[(GUID, u64, &[u16])] = &[
         (GUID::from_u128(0xA0C1853B_5C40_4B15_8766_3CF1C58F985A), 0x0000_0000_0000_0001, &[4103, 4104]),
-        (GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716), 0x50, &[]),
+        (GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716), 0x10, &[1]),
         (GUID::from_u128(0x1418EF04_B0B4_4623_BF7E_D74AB47BBDAA), u64::MAX, &[11, 23, 5857, 5858, 5860, 5861]),
         (GUID::from_u128(0xEF1CC15B_46C1_414E_BB95_E76B077BD51E), u64::MAX, &[3, 16403]),
         (GUID::from_u128(0xE13C0D23_CCBC_4E12_931B_D9CC2EEE27E4), 0x0000_0000_0000_0038, &[143, 151, 152, 155]),
@@ -583,6 +598,17 @@ where
                 return;
             }
 
+            // 3. Microsoft-Windows-Kernel-Process Event 1 (ProcessStart): catches sub-50ms LOLBins
+            //    that exit faster than polling-based Toolhelp snapshots.
+            if prov_d1 == 0x22FB2CD6 && event_id == 1 {
+                if let Some(text) = extract_tdh_event_text(rec)
+                    && let Some(alert) = evaluate_kernel_process_start_tdh(pid, &text)
+                {
+                    emit(alert);
+                }
+                return;
+            }
+
             let provider_tag = match prov_d1 {
                 0xA0C1853B => "powershell",
                 0x1418EF04 => "wmi",
@@ -656,12 +682,133 @@ where
         })
         .map_err(|e| format!("Failed to spawn ETW consumer: {e}"))?;
 
+    let kernel_proc_session = start_kernel_process_system_logger();
+
     Ok(EtwSensorHandle {
         stop_flag,
         session_name: SESSION_NAME.to_string(),
         trace_handle: raw_handle,
         thread: Some(thread),
+        kernel_proc_session,
     })
+}
+
+/// Starts a companion `EVENT_TRACE_SYSTEM_LOGGER_MODE` ETW session subscribed to
+/// `SystemProcessProviderGuid` (`{151F55DC-467D-471F-83B5-5F889D46FF66}`), which delivers
+/// kernel-captured `ImageFileName` + full UTF-16LE `CommandLine` on every `ProcessStart`
+/// (Opcode 1) even for sub-millisecond LOLBins that exit before user-mode queries can open them.
+#[cfg(windows)]
+fn start_kernel_process_system_logger() -> Option<(String, u64, JoinHandle<()>)> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Diagnostics::Etw::{
+        EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_LOGFILEW,
+        EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+    };
+
+    const KP_SESSION_NAME: &str = "RubberAV_ETW_KernelProc";
+    const EVENT_TRACE_SYSTEM_LOGGER_MODE: u32 = 0x0200_0000;
+    const SYSTEM_PROCESS_PROVIDER_GUID: GUID =
+        GUID::from_u128(0x151F55DC_467D_471F_83B5_5F889D46FF66);
+    const SYSTEM_PROCESS_KW_GENERAL: u64 = 0x1;
+
+    let name_w = to_wide_str(KP_SESSION_NAME);
+    let prop_size = size_of::<EVENT_TRACE_PROPERTIES>() + name_w.len() * 2 + 64;
+    let mut prop_buf = vec![0u8; prop_size];
+
+    let props = unsafe { &mut *(prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
+    props.Wnode.BufferSize = prop_size as u32;
+    props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    props.Wnode.ClientContext = 1;
+    props.FlushTimer = 1;
+    props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+    props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+
+    let mut session_handle: CONTROLTRACE_HANDLE = unsafe { zeroed() };
+    let mut st = unsafe { StartTraceW(&mut session_handle, name_w.as_ptr(), props) };
+    if st == ERROR_ALREADY_EXISTS {
+        stop_etw_session(KP_SESSION_NAME, 0);
+        st = unsafe { StartTraceW(&mut session_handle, name_w.as_ptr(), props) };
+    }
+    if st != ERROR_SUCCESS {
+        return None;
+    }
+
+    let en = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            &SYSTEM_PROCESS_PROVIDER_GUID,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+            TRACE_LEVEL_INFORMATION as u8,
+            SYSTEM_PROCESS_KW_GENERAL,
+            0,
+            0,
+            null(),
+        )
+    };
+    if en != ERROR_SUCCESS {
+        stop_etw_session(KP_SESSION_NAME, 0);
+        return None;
+    }
+
+    unsafe extern "system" fn kernel_proc_callback(record: *mut EVENT_RECORD) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if record.is_null() {
+                return;
+            }
+            let rec = unsafe { &*record };
+            // Process_TypeGroup1 (`{3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C}`), Opcode 1 = ProcessStart.
+            if rec.EventHeader.ProviderId.data1 != 0x3D6FA8D0
+                || rec.EventHeader.EventDescriptor.Opcode != 1
+            {
+                return;
+            }
+            let pid = rec.EventHeader.ProcessId;
+            if let Some(text) = extract_tdh_event_text(rec)
+                && let Some(alert) = evaluate_kernel_process_start_tdh(pid, &text)
+                && let Some(slot) = ETW_CB.get()
+                && let Some(cb) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            {
+                cb(alert);
+            }
+        }));
+    }
+
+    let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+    let mut name_mut = name_w;
+    logfile.LoggerName = name_mut.as_mut_ptr();
+    logfile.Anonymous1.ProcessTraceMode =
+        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous2.EventRecordCallback = Some(kernel_proc_callback);
+
+    let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+    if trace_handle.Value == u64::MAX {
+        stop_etw_session(KP_SESSION_NAME, 0);
+        return None;
+    }
+
+    let raw_handle = trace_handle.Value;
+    let Ok(thread) = thread::Builder::new()
+        .name("rubber-etw-kproc".to_string())
+        .spawn(move || {
+            let _ = crate::hardening::harden_current_thread_dacl();
+            let h = windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
+                Value: raw_handle,
+            };
+            unsafe {
+                let _ = ProcessTrace(&h, 1, null_mut(), null_mut());
+            }
+        })
+    else {
+        stop_etw_session(KP_SESSION_NAME, raw_handle);
+        return None;
+    };
+
+    Some((KP_SESSION_NAME.to_string(), raw_handle, thread))
 }
 
 #[cfg(not(windows))]
@@ -701,6 +848,115 @@ fn stop_etw_session(session_name: &str, trace_handle: u64) {
 
 pub fn default_tasks_dir() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\Tasks")
+}
+
+/// Inspects a newly registered TaskScheduler XML file referenced by `TaskName=\...` in Event 106/140.
+fn inspect_registered_task_from_etw(pid: u32, text_payload: &str) -> Option<BehaviorAlert> {
+    let task_name = text_payload.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("TaskName").then(|| v.trim())
+    })?;
+    let rel = task_name.trim_start_matches('\\');
+    if rel.is_empty() || rel.contains("..") || rel.contains(':') {
+        return None;
+    }
+    let task_path = default_tasks_dir().join(rel);
+    let raw = fs::read(&task_path).ok()?;
+    let xml = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    for action in parse_scheduled_task_xml(&xml) {
+        let alert = evaluate_persistence_entry(&PersistenceEntry {
+            key_path: format!("TaskScheduler\\{rel}"),
+            value_name: rel.to_string(),
+            value_data: action,
+        });
+        if alert.severity != Severity::Clean {
+            return Some(BehaviorAlert {
+                source: "etw_taskscheduler",
+                pid: Some(pid),
+                ..alert
+            });
+        }
+    }
+    None
+}
+
+fn parse_tdh_u32(val: &str) -> Option<u32> {
+    let s = val.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Parses `Microsoft-Windows-Kernel-Process` Event 1 OR `SystemProcessProviderGuid` MOF
+/// `Process_TypeGroup1` (Opcode 1) TDH key=value fields and evaluates the newly spawned process
+/// immediately (catches sub-50ms LOLBins with kernel-captured `CommandLine` even after exit).
+#[cfg(windows)]
+fn evaluate_kernel_process_start_tdh(header_pid: u32, tdh_text: &str) -> Option<BehaviorAlert> {
+    let mut child_pid = header_pid;
+    let mut parent_pid = 0u32;
+    let mut image_raw = String::new();
+    let mut cmd_tdh = String::new();
+    for line in tdh_text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let val = v.trim();
+        match k.trim() {
+            "ProcessID" | "ProcessId" => {
+                if let Some(p) = parse_tdh_u32(val) { child_pid = p; }
+            }
+            "ParentProcessID" | "ParentId" => {
+                if let Some(p) = parse_tdh_u32(val) { parent_pid = p; }
+            }
+            "ImageName" | "ImageFileName" => image_raw = val.to_string(),
+            "CommandLine" => cmd_tdh = val.to_string(),
+            _ => {}
+        }
+    }
+    if child_pid <= 4 || child_pid == std::process::id() {
+        return None;
+    }
+    let (queried_img, queried_cmd) = if cmd_tdh.is_empty() {
+        crate::behavior::query_process_details(child_pid)
+    } else {
+        (None, None)
+    };
+    let image_path = queried_img.or_else(|| (!image_raw.is_empty()).then(|| PathBuf::from(&image_raw)));
+    let exe_name = image_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| image_raw.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_default();
+    if exe_name.is_empty() {
+        return None;
+    }
+    let command_line = if !cmd_tdh.is_empty() { Some(cmd_tdh) } else { queried_cmd };
+    let parent_name = (parent_pid > 4)
+        .then(|| crate::behavior::query_process_details(parent_pid).0)
+        .flatten()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+
+    let mut alert = evaluate_process(&ProcessInfo {
+        pid: child_pid,
+        parent_pid,
+        exe_name,
+        parent_name,
+        image_path,
+        command_line,
+    })?;
+    alert.source = "etw_process";
+    Some(alert)
 }
 
 #[cfg(windows)]
@@ -1132,5 +1388,24 @@ mod tests {
 
         let dotnet_m = evaluate_etw_event("dotnet", 143, 6666, "MethodName=AmsiScanBuffer").unwrap();
         assert_eq!(dotnet_m.findings[0].rule_id, "ETW.DOTNET_METHOD_TAMPER");
+
+        #[cfg(windows)]
+        {
+            let kp = evaluate_kernel_process_start_tdh(
+                0,
+                "ProcessId=0x1a2b\nParentId=0x400\nImageFileName=forfiles.exe\nCommandLine=forfiles.exe /p C:\\Windows\\System32 /m notepad.exe /c \"cmd /c echo test\"",
+            )
+            .expect("kernel system-logger ProcessStart must catch short-lived forfiles");
+            assert_eq!(kp.pid, Some(0x1a2b));
+            assert_eq!(kp.source, "etw_process");
+            assert!(kp.findings.iter().any(|f| f.rule_id == "BEH.LOLBIN_FORFILES"));
+
+            let st = evaluate_kernel_process_start_tdh(
+                0,
+                "ProcessId=9912\nParentId=1024\nImageFileName=schtasks.exe\nCommandLine=schtasks /create /tn Upd /tr \"powershell.exe -w hidden -c echo hi\" /sc ONCE /st 23:59",
+            )
+            .expect("kernel system-logger ProcessStart must catch schtasks /create");
+            assert!(st.findings.iter().any(|f| f.rule_id == "BEH.SCHTASKS_PERSIST"));
+        }
     }
 }

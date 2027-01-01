@@ -12,3 +12,4 @@
 *.key
 *.rqv
 *.manifest
+bench/last_vm_report.json

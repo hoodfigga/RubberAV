@@ -550,7 +550,32 @@ fn evaluate_command_line(
         push("BEH.AV_TAMPER_CMD", 75, "Command attempts to disable AV protection, clear event logs, or bypass AMSI", Some("T1562.001"));
     }
 
-    // 6. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
+    // 6. High-risk scheduled task, remote MSI, curl-to-shell, and forfiles proxy LOLBins.
+    if (exe_lower == "schtasks.exe" || lower.contains("schtasks"))
+        && (lower.contains("/create") || lower.contains("-create"))
+        && [
+            "powershell", "pwsh", "mshta", "wscript", "cscript", "rundll32", "regsvr32",
+            "certutil", "\\temp\\", "\\users\\public\\", "\\appdata\\",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        push("BEH.SCHTASKS_PERSIST", 70, "schtasks /create registers task invoking script host or drop-zone payload", Some("T1053.005"));
+    }
+    if (exe_lower == "msiexec.exe" || lower.contains("msiexec"))
+        && (lower.contains("/i") || lower.contains("/q"))
+        && (lower.contains("http://") || lower.contains("https://"))
+    {
+        push("BEH.LOLBIN_MSIEXEC_REMOTE", 70, "msiexec executing remote HTTP/HTTPS MSI package", Some("T1218.007"));
+    }
+    if (exe_lower == "forfiles.exe" || lower.contains("forfiles"))
+        && lower.contains("/c")
+        && ["powershell", "cmd", "mshta", "wscript", "rundll32"].iter().any(|k| lower.contains(k))
+    {
+        push("BEH.LOLBIN_FORFILES", 65, "forfiles /c indirect command execution proxy", Some("T1202"));
+    }
+
+    // 7. Stacked PowerShell stealth / bypass flags (including short `-e`/`-ec`/`-en`).
     let stealth_flags = [
         "-enc", "-encodedcommand", " -ec ", " -en ", " -e ",
         "-w hidden", "-windowstyle hidden", "-ep bypass", "-executionpolicy bypass", "-nop", "-noprofile",
@@ -646,7 +671,7 @@ pub fn snapshot_processes() -> Result<Vec<ProcessInfo>, String> {
 
 /// Queries full image path and command line using ONLY `PROCESS_QUERY_LIMITED_INFORMATION`.
 #[cfg(windows)]
-fn query_process_details(pid: u32) -> (Option<PathBuf>, Option<String>) {
+pub(crate) fn query_process_details(pid: u32) -> (Option<PathBuf>, Option<String>) {
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -803,20 +828,28 @@ pub fn terminate_process(_pid: u32, _exe_name: &str) -> Result<(), String> {
 /// Enumerates string values inside a `HKCU` subkey (e.g. `Software\Microsoft\Windows\CurrentVersion\Run`).
 #[cfg(windows)]
 pub fn read_hkcu_run_values(subkey: &str) -> HashMap<String, String> {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    read_registry_run_values(HKEY_CURRENT_USER, subkey)
+}
+
+#[cfg(windows)]
+fn read_registry_run_values(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> HashMap<String, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-        REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
 
     let mut out = HashMap::new();
     let wide_sub = to_wide_str(subkey);
 
     let mut hkey: HKEY = null_mut();
-    let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let st = unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
     if st != ERROR_SUCCESS || hkey.is_null() {
         return out;
     }
@@ -860,6 +893,38 @@ pub fn read_hkcu_run_values(subkey: &str) -> HashMap<String, String> {
     }
 
     unsafe { RegCloseKey(hkey) };
+    out
+}
+
+/// Enumerates loaded interactive user SID hives under `HKEY_USERS` (`S-1-5-21-*`, non-`_Classes`)
+/// so the `LOCAL SYSTEM` Windows Service monitors every logged-in user's `HKCU\...\Run` keys.
+#[cfg(windows)]
+fn loaded_user_sid_hives() -> Vec<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegEnumKeyExW, HKEY_USERS};
+
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    let mut buf = [0u16; 256];
+    loop {
+        let mut len = buf.len() as u32;
+        let st = unsafe {
+            RegEnumKeyExW(HKEY_USERS, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+        };
+        if st == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if st == ERROR_SUCCESS {
+            let name = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
+            if name.starts_with("S-1-5-21-") && !name.ends_with("_Classes") {
+                out.push(name);
+            }
+        }
+        idx += 1;
+    }
     out
 }
 
@@ -962,22 +1027,53 @@ impl BehaviorMonitor {
             .map_err(|e| format!("Failed to spawn process monitor: {e}"))?;
         let _ = ready_rx.recv();
 
-        // Spawn zero-polling registry persistence watchers (`HKCU\...\Run` and `RunOnce`).
+        // Spawn zero-polling registry persistence watchers across HKCU, HKLM, and all loaded
+        // interactive HKEY_USERS\<SID> hives (covers both user-mode desktop and LOCAL SYSTEM service).
         let mut reg_threads = Vec::new();
         #[cfg(windows)]
         if cfg.watch_registry {
+            use windows_sys::Win32::System::Registry::{
+                HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+            };
+            let mut targets: Vec<(usize, String, String)> = Vec::new();
             for &subkey in HKCU_RUN_KEYS {
+                targets.push((HKEY_CURRENT_USER as usize, format!("HKCU\\{subkey}"), subkey.to_string()));
+                targets.push((HKEY_LOCAL_MACHINE as usize, format!("HKLM\\{subkey}"), subkey.to_string()));
+            }
+            for sid in loaded_user_sid_hives() {
+                for &subkey in HKCU_RUN_KEYS {
+                    let full_sub = format!("{sid}\\{subkey}");
+                    targets.push((HKEY_USERS as usize, format!("HKU\\{full_sub}"), full_sub));
+                }
+            }
+            for (root_raw, label, sub) in targets {
                 let stop_r = Arc::clone(&stop_flag);
                 let cb_r = Arc::clone(&on_alert);
-                let sub = subkey.to_string();
                 let handle = thread::Builder::new()
                     .name("rubber-reg-watch".to_string())
                     .spawn(move || {
                         let _ = crate::hardening::harden_current_thread_dacl();
-                        watch_hkcu_run_key(&sub, stop_event, stop_r, cb_r)
+                        watch_registry_run_key(root_raw, &label, &sub, stop_event, stop_r, cb_r)
                     })
                     .map_err(|e| format!("Failed to spawn registry monitor: {e}"))?;
                 reg_threads.push(handle);
+            }
+
+            // Watch `C:\Windows\System32\Tasks` directly via zero-polling `ReadDirectoryChangesW`
+            // so scheduled task XML persistence is caught even when TaskScheduler/Operational is disabled.
+            let tasks_dir = crate::etw::default_tasks_dir();
+            if tasks_dir.is_dir() {
+                let stop_t = Arc::clone(&stop_flag);
+                let cb_t = Arc::clone(&on_alert);
+                if let Ok(handle) = thread::Builder::new()
+                    .name("rubber-tasks-watch".to_string())
+                    .spawn(move || {
+                        let _ = crate::hardening::harden_current_thread_dacl();
+                        watch_scheduled_tasks_dir(&tasks_dir, stop_event, stop_t, cb_t)
+                    })
+                {
+                    reg_threads.push(handle);
+                }
             }
         }
 
@@ -1078,7 +1174,9 @@ where
 }
 
 #[cfg(windows)]
-fn watch_hkcu_run_key<F>(
+fn watch_registry_run_key<F>(
+    root_raw: usize,
+    key_display: &str,
     subkey: &str,
     stop_event: usize,
     stop_flag: Arc<AtomicBool>,
@@ -1090,24 +1188,17 @@ where
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
-        KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, KEY_NOTIFY, KEY_READ,
+        REG_NOTIFY_CHANGE_LAST_SET,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
     };
 
+    let root = root_raw as HKEY;
     let wide_sub = to_wide_str(subkey);
     let mut hkey: HKEY = null_mut();
-    let st = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide_sub.as_ptr(),
-            0,
-            KEY_READ | KEY_NOTIFY,
-            &mut hkey,
-        )
-    };
+    let st = unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ | KEY_NOTIFY, &mut hkey) };
     if st != ERROR_SUCCESS || hkey.is_null() {
         return 0;
     }
@@ -1118,9 +1209,8 @@ where
         return 0;
     }
 
-    let mut baseline = read_hkcu_run_values(subkey);
+    let mut baseline = read_registry_run_values(root, subkey);
     let mut changes = 0u64;
-    let key_display = format!("HKCU\\{subkey}");
 
     while !stop_flag.load(Ordering::Relaxed) {
         unsafe { ResetEvent(reg_event) };
@@ -1140,12 +1230,12 @@ where
             break;
         }
 
-        let current = read_hkcu_run_values(subkey);
+        let current = read_registry_run_values(root, subkey);
         for (name, val) in &current {
             if baseline.get(name) != Some(val) {
                 changes += 1;
                 let alert = evaluate_persistence_entry(&PersistenceEntry {
-                    key_path: key_display.clone(),
+                    key_path: key_display.to_string(),
                     value_name: name.clone(),
                     value_data: val.clone(),
                 });
@@ -1158,6 +1248,165 @@ where
     unsafe {
         CloseHandle(reg_event);
         RegCloseKey(hkey);
+    }
+    changes
+}
+
+#[cfg(windows)]
+fn watch_scheduled_tasks_dir<F>(
+    tasks_dir: &std::path::Path,
+    stop_event: usize,
+    stop_flag: Arc<AtomicBool>,
+    on_alert: Arc<F>,
+) -> u64
+where
+    F: Fn(BehaviorAlert) + Send + Sync,
+{
+    use std::ffi::OsString;
+    use std::mem::zeroed;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+        FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_FILE_NAME,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    let wide_dir = crate::util::to_wide_path(tasks_dir);
+    let dir_handle = unsafe {
+        CreateFileW(
+            wide_dir.as_ptr(),
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            null_mut(),
+        )
+    };
+    if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null() {
+        return 0;
+    }
+
+    let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if io_event.is_null() {
+        unsafe { CloseHandle(dir_handle) };
+        return 0;
+    }
+
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut recent: HashMap<String, u64> = HashMap::new();
+    let mut changes = 0u64;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        unsafe { ResetEvent(io_event) };
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = io_event;
+        let mut bytes_ret = 0u32;
+
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                dir_handle,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                1,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_CREATION,
+                &mut bytes_ret,
+                &mut ov,
+                None,
+            )
+        };
+        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            break;
+        }
+
+        let handles: [HANDLE; 2] = [io_event, stop_event as HANDLE];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
+            unsafe { CancelIoEx(dir_handle, &ov) };
+            break;
+        }
+        if wait != WAIT_OBJECT_0 {
+            unsafe { CancelIoEx(dir_handle, &ov) };
+            break;
+        }
+
+        let mut transferred = 0u32;
+        if unsafe { GetOverlappedResult(dir_handle, &ov, &mut transferred, 0) } == 0
+            || transferred == 0
+        {
+            continue;
+        }
+
+        let mut offset = 0usize;
+        let limit = (transferred as usize).min(buf.len());
+        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= limit {
+            let fni = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+            let name_bytes = fni.FileNameLength as usize;
+            let name_start = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+            if name_start + name_bytes <= limit
+                && matches!(
+                    fni.Action,
+                    FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
+                )
+            {
+                let u16s: Vec<u16> = buf[name_start..name_start + name_bytes]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let rel = OsString::from_wide(&u16s).to_string_lossy().into_owned();
+                let key = rel.to_ascii_lowercase();
+                let now = now_epoch_secs();
+                if recent.len() > 256 {
+                    recent.retain(|_, &mut ts| now.saturating_sub(ts) <= 10);
+                }
+                if recent.get(&key).is_none_or(|&ts| now.saturating_sub(ts) >= 2) {
+                    recent.insert(key, now);
+                    let full = tasks_dir.join(&rel);
+                    let raw = std::fs::read(&full).or_else(|_| {
+                        thread::sleep(Duration::from_millis(60));
+                        std::fs::read(&full)
+                    });
+                    if let Ok(bytes) = raw {
+                        let xml = crate::etw::decode_task_xml_bytes(&bytes);
+                        for action in crate::etw::parse_scheduled_task_xml(&xml) {
+                            let mut alert = evaluate_persistence_entry(&PersistenceEntry {
+                                key_path: format!("ScheduledTask\\{rel}"),
+                                value_name: rel.clone(),
+                                value_data: action,
+                            });
+                            if alert.severity == Severity::Malicious {
+                                alert.source = "tasks_watch";
+                                changes += 1;
+                                on_alert(alert);
+                            }
+                        }
+                    }
+                }
+            }
+            if fni.NextEntryOffset == 0 {
+                break;
+            }
+            offset = offset.saturating_add(fni.NextEntryOffset as usize);
+        }
+    }
+
+    unsafe {
+        CloseHandle(io_event);
+        CloseHandle(dir_handle);
     }
     changes
 }
