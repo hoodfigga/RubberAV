@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::archive::{looks_like_gzip, looks_like_zip, scan_gzip_bytes, scan_zip_bytes};
 use crate::cache::{CacheReader, CachedVerdictEntry, ScanCache};
-use crate::doc::{analyze_non_archive_document, analyze_ooxml_bytes, is_ooxml_extension};
+use crate::doc::{analyze_non_archive_document, analyze_ooxml_bytes};
 use crate::exclusions::ExclusionSnapshot;
 use crate::pe::{analyze_pe, looks_like_pe};
 use crate::rules::{HashFeedDb, LoadedRulePack};
@@ -173,25 +173,31 @@ impl ScanEngine {
         let (digest, kind, has_pe_sig_dir, mut findings) = if file_size > cfg.max_in_memory_bytes {
             self.scan_large_file_streaming(path, &mut file)?
         } else {
-            let mut data = Vec::with_capacity(file_size as usize);
-            file.read_to_end(&mut data)?;
-
-            let digest = sha256_bytes(&data);
-            if cfg.exclusions.is_hash_excluded(&digest) {
-                return Ok(Verdict::excluded_verdict(
-                    path.to_path_buf(),
-                    file_size,
-                    hex_encode(&digest),
-                    FileKind::Other,
-                    started.elapsed().as_micros() as u64,
-                ));
+            let cap = cfg.max_in_memory_bytes;
+            let mut data = Vec::with_capacity((file_size as usize).min(cap as usize));
+            file.by_ref().take(cap.saturating_add(1)).read_to_end(&mut data)?;
+            if data.len() as u64 > cap {
+                drop(data);
+                file.seek(SeekFrom::Start(0))?;
+                self.scan_large_file_streaming(path, &mut file)?
+            } else {
+                let digest = sha256_bytes(&data);
+                if cfg.exclusions.is_hash_excluded(&digest) {
+                    return Ok(Verdict::excluded_verdict(
+                        path.to_path_buf(),
+                        file_size,
+                        hex_encode(&digest),
+                        FileKind::Other,
+                        started.elapsed().as_micros() as u64,
+                    ));
+                }
+                let mut findings = Vec::new();
+                if let Some(f) = self.signatures.check_hash(&digest) {
+                    findings.push(f);
+                }
+                let (kind, has_sig) = self.inspect_buffer_detailed(path, &data, 0, cfg, &mut findings);
+                (digest, kind, has_sig, findings)
             }
-            let mut findings = Vec::new();
-            if let Some(f) = self.signatures.check_hash(&digest) {
-                findings.push(f);
-            }
-            let (kind, has_sig) = self.inspect_buffer_detailed(path, &data, 0, cfg, &mut findings);
-            (digest, kind, has_sig, findings)
         };
 
         if cfg.exclusions.is_hash_excluded(&digest) {
@@ -355,11 +361,9 @@ impl ScanEngine {
         }
 
         if looks_like_zip(data) {
-            let is_ooxml = is_ooxml_extension(path) || analyze_ooxml_bytes(data, out);
-            if is_ooxml {
-                if is_ooxml_extension(path) {
-                    let _ = analyze_ooxml_bytes(data, out);
-                }
+            // Only treat as OOXML if the ZIP actually contains Office XML structure;
+            // a malicious `.zip` renamed to `.docx` must still fall through to `scan_zip_bytes`.
+            if analyze_ooxml_bytes(data, out) {
                 return (FileKind::Document, false);
             }
             if cfg.scan_archives {

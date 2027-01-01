@@ -110,11 +110,7 @@ fn count_ascii_charcode_run(bytes: &[u8]) -> u32 {
 /// command line or bounded script window (<= 4 KiB, ~5 microseconds).
 pub fn extract_lolbin_features(text: &str) -> [f32; FEAT_DIM] {
     let slice = if text.len() > 4096 {
-        let mut end = 4096;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        &text[..text.floor_char_boundary(4096)]
     } else {
         text
     };

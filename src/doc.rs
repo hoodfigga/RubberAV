@@ -7,13 +7,13 @@
 use std::path::Path;
 
 use crate::archive::{decompress_zip_entry, parse_zip_directory};
+use crate::util::hex_nibble;
 use crate::verdict::{Category, FileKind, Finding};
 
 const LNK_CLSID: [u8; 16] = [
     0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];
 
-const OOXML_EXTS: &[&str] = &["docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "dotm", "xltm"];
 const HTML_EXTS: &[&str] = &["html", "htm", "hta", "svg", "xhtml"];
 
 /// Returns `true` if `data` starts with the binary MS-SHLLINK `.lnk` header.
@@ -23,12 +23,6 @@ pub fn looks_like_lnk(data: &[u8]) -> bool {
 
 pub fn looks_like_pdf(data: &[u8]) -> bool {
     data.len() >= 5 && (&data[..5] == b"%PDF-" || data[..data.len().min(1024)].windows(5).any(|w| w == b"%PDF-"))
-}
-
-pub fn is_ooxml_extension(path: &Path) -> bool {
-    ext_lower(path)
-        .map(|e| OOXML_EXTS.contains(&e.as_str()))
-        .unwrap_or(false)
 }
 
 pub fn is_html_extension(path: &Path) -> bool {
@@ -87,31 +81,40 @@ pub fn analyze_rtf(data: &[u8], out: &mut Vec<Finding>) {
         .iter()
         .any(|k| lower.contains(k));
 
-    // Decode hex nibble stream inside `\objdata ... }` (ignoring RTF whitespace/newlines).
+    // Decode hex nibble streams across up to 16 `\objdata ... }` blocks (defeats decoy-first-block bypass).
     let mut obj_decoded = Vec::new();
-    if let Some(pos) = lower.find("\\objdata") {
+    let mut search_from = 0usize;
+    let mut blocks = 0usize;
+    while blocks < 16 && obj_decoded.len() < 128 * 1024 {
+        let Some(rel) = lower[search_from..].find("\\objdata") else { break };
+        let start = search_from + rel + 8;
         let mut nibbles = Vec::new();
-        for &b in &slice[pos + 8..slice.len().min(pos + 128 * 1024)] {
+        let mut end = start;
+        for (i, &b) in slice[start..slice.len().min(start + 64 * 1024)].iter().enumerate() {
+            end = start + i + 1;
             if b == b'}' {
                 break;
             }
-            let val = match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let Some(v) = val {
+            if let Some(v) = hex_nibble(b) {
                 nibbles.push(v);
             }
         }
         for pair in nibbles.as_chunks::<2>().0 {
+            if obj_decoded.len() >= 128 * 1024 {
+                break;
+            }
             obj_decoded.push((pair[0] << 4) | pair[1]);
         }
+        search_from = end.max(start + 1);
+        blocks += 1;
     }
     let obj_text_low = String::from_utf8_lossy(&obj_decoded).to_ascii_lowercase();
-    let has_embedded_exec_or_url = obj_decoded.windows(2).any(|w| w == b"MZ")
-        || ["equation.3", "ole2link", "http://", "https://", "powershell", "cmd.exe", "mshta"]
+    let has_embedded_pe = obj_decoded
+        .windows(2)
+        .enumerate()
+        .any(|(i, w)| w == b"MZ" && crate::pe::looks_like_pe(&obj_decoded[i..]));
+    let has_embedded_exec_or_url = has_embedded_pe
+        || ["equation.3", "ole2link", "http://", "https://", "powershell", "cmd.exe", "mshta", "this program"]
             .iter()
             .any(|k| obj_text_low.contains(k));
 
@@ -260,16 +263,10 @@ pub fn analyze_lnk(data: &[u8], out: &mut Vec<Finding>) {
         let chars = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
         off += 2;
         if is_unicode {
-            let bytes = chars.saturating_mul(2);
-            let end = off.saturating_add(bytes).min(data.len());
-            let u16s: Vec<u16> = data[off..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
+            let end = off.saturating_add(chars.saturating_mul(2)).min(data.len());
+            let s = crate::util::decode_utf16le(&data[off..end]);
             off = end;
-            String::from_utf16_lossy(&u16s)
+            s
         } else {
             let end = off.saturating_add(chars).min(data.len());
             let s = String::from_utf8_lossy(&data[off..end]).into_owned();
@@ -503,7 +500,7 @@ fn decode_pdf_name_hex(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'#'
             && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (pdf_hex(bytes[i + 1]), pdf_hex(bytes[i + 2]))
+            && let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
             out.push((h << 4) | l);
             i += 3;
@@ -515,13 +512,16 @@ fn decode_pdf_name_hex(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn pdf_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn has_pdf_token(text: &str, tok: &str) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(tok) {
+        let after = pos + rel + tok.len();
+        if text.as_bytes().get(after).is_none_or(|b| !b.is_ascii_alphabetic()) {
+            return true;
+        }
+        pos = after;
     }
+    false
 }
 
 /// Scans PDF structure (after decoding PDF `#XX` name hex escapes) for active JavaScript,
@@ -534,8 +534,8 @@ pub fn analyze_pdf(data: &[u8], out: &mut Vec<Finding>) {
     } else {
         raw.into_owned()
     };
-    let has_js = text.contains("/JavaScript") || text.contains("/JS ") || text.contains("/JS(") || text.contains("/JS<");
-    let has_auto = text.contains("/OpenAction") || text.contains("/AA ") || text.contains("/AA<<");
+    let has_js = text.contains("/JavaScript") || has_pdf_token(&text, "/JS");
+    let has_auto = text.contains("/OpenAction") || has_pdf_token(&text, "/AA");
     let has_launch = text.contains("/Launch");
     let has_embed = text.contains("/EmbeddedFile");
 

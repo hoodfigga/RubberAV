@@ -280,8 +280,8 @@ pub struct MotwInfo {
 pub fn read_motw(path: &Path) -> Option<MotwInfo> {
     let mut ads = path.as_os_str().to_os_string();
     ads.push(":Zone.Identifier");
-    let text = std::fs::read_to_string(ads).ok()?;
-    parse_zone_identifier(&text)
+    let buf = crate::util::read_file_capped(Path::new(&ads), 16 * 1024, false).ok()?;
+    parse_zone_identifier(&String::from_utf8_lossy(&buf))
 }
 
 #[cfg(not(windows))]

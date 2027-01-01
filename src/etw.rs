@@ -34,8 +34,13 @@ pub fn parse_scheduled_task_xml(xml: &str) -> Vec<String> {
     let lower = xml.to_ascii_lowercase();
     let mut pos = 0usize;
 
-    while let Some(rel_start) = lower[pos..].find("<exec>") {
+    while let Some(rel_start) = lower[pos..].find("<exec") {
         let exec_start = pos + rel_start;
+        let next_b = lower.as_bytes().get(exec_start + 5).copied();
+        if !matches!(next_b, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+            pos = exec_start + 5;
+            continue;
+        }
         let exec_end = lower[exec_start..]
             .find("</exec>")
             .map(|e| exec_start + e)
@@ -52,7 +57,7 @@ pub fn parse_scheduled_task_xml(xml: &str) -> Vec<String> {
             };
             actions.push(combined);
         }
-        pos = exec_end;
+        pos = exec_end.max(exec_start + 5);
     }
 
     actions
@@ -136,11 +141,7 @@ pub fn audit_scheduled_tasks(tasks_dir: &Path) -> ScheduledTaskAudit {
 /// Decodes Windows Scheduled Task XML (which is commonly UTF-16LE with BOM or UTF-8).
 pub(crate) fn decode_task_xml_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let u16s: Vec<u16> = raw[2..]
-            .as_chunks::<2>().0.iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
+        crate::util::decode_utf16le(&raw[2..])
     } else {
         String::from_utf8_lossy(raw).into_owned()
     }
@@ -160,6 +161,9 @@ pub fn record_recent_file_pid(path_or_name: &str, pid: u32) {
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() > 4096 {
         guard.retain(|_, &mut (_, ts)| now.duration_since(ts) <= std::time::Duration::from_secs(30));
+        if guard.len() > 8192 {
+            guard.clear();
+        }
     }
     guard.insert(key, (pid, now));
 }
@@ -876,25 +880,18 @@ fn inspect_registered_task_from_etw(pid: u32, text_payload: &str) -> Option<Beha
         return None;
     }
     let task_path = default_tasks_dir().join(rel);
-    let raw = fs::read(&task_path).ok()?;
-    let xml = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let u16s: Vec<u16> = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else {
-        String::from_utf8_lossy(&raw).into_owned()
-    };
+    if crate::util::ensure_safe_local_mutation_path(&task_path).is_err() {
+        return None;
+    }
+    let raw = crate::util::read_file_capped(&task_path, 512 * 1024, true).ok()?;
+    let xml = decode_task_xml_bytes(&raw);
     for action in parse_scheduled_task_xml(&xml) {
         let alert = evaluate_persistence_entry(&PersistenceEntry {
             key_path: format!("TaskScheduler\\{rel}"),
             value_name: rel.to_string(),
             value_data: action,
         });
-        if alert.severity != Severity::Clean {
+        if alert.severity == Severity::Malicious {
             return Some(BehaviorAlert {
                 source: "etw_taskscheduler",
                 pid: Some(pid),

@@ -613,7 +613,7 @@ impl RubberApp {
         let (use_cache, auto_q) = (self.scan_use_cache, self.scan_auto_quarantine);
         let mut cfg = ScanConfig { verify_signatures: self.scan_verify_sigs, scan_archives: self.scan_archives, ..Default::default() };
 
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let started = Instant::now();
             if excl_path.exists()
                 && let Ok(snap) = ExclusionStore::open(&excl_path).and_then(|s| s.snapshot())
@@ -657,7 +657,7 @@ impl RubberApp {
         if self.busy_mem { return; }
         self.busy_mem = true;
         let (engine, include_jit, tx, hub) = (Arc::clone(&self.engine), self.mem_include_jit, self.tx.clone(), Arc::clone(&self.hub));
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let started = Instant::now();
             let res = scan_process_memory(None, include_jit, &engine.signatures).map(|rep| {
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -684,7 +684,7 @@ impl RubberApp {
         if self.busy_ps { return; }
         self.busy_ps = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let started = Instant::now();
             let res = snapshot_processes().map(|procs| {
                 let total_procs = procs.len();
@@ -713,7 +713,7 @@ impl RubberApp {
         if self.busy_net { return; }
         self.busy_net = true;
         let (tx, ip_rules, domain_rules) = (self.tx.clone(), self.loaded_pack.ip_rules.clone(), self.loaded_pack.domain_rules.clone());
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let started = Instant::now();
             let res = snapshot_tcp_connections().map(|conns| {
                 let tcp_alerts = conns.iter().filter_map(|c| evaluate_connection(c, &ip_rules)).collect();
@@ -736,7 +736,7 @@ impl RubberApp {
         if self.busy_rules { return; }
         self.busy_rules = true;
         let (tx, rules_dir) = (self.tx.clone(), self.paths.rules_dir.clone());
-        thread::spawn(move || { let _ = tx.send(WorkerMsg::RulesTestDone(test_rules_dir(&rules_dir, None))); });
+        spawn_hardened_worker(move || { let _ = tx.send(WorkerMsg::RulesTestDone(test_rules_dir(&rules_dir, None))); });
     }
 
     fn spawn_feed_update(&mut self) {
@@ -744,7 +744,7 @@ impl RubberApp {
         self.busy_feeds = true;
         let (tx, rdir, fdb) = (self.tx.clone(), self.paths.rules_dir.clone(), self.paths.feed_db_path.clone());
         let key = std::env::var("ABUSECH_AUTH_KEY").ok();
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let _ = tx.send(WorkerMsg::FeedUpdateDone(update_open_threat_feeds(&rdir, &fdb, key.as_deref())));
         });
     }
@@ -764,7 +764,7 @@ impl RubberApp {
 
     fn spawn_doctor_refresh(&mut self) {
         let (tx, paths, engine, pack_files) = (self.tx.clone(), self.paths.clone(), Arc::clone(&self.engine), self.loaded_pack.files_loaded.len());
-        thread::spawn(move || {
+        spawn_hardened_worker(move || {
             let integrity = std::env::current_exe()
                 .ok()
                 .and_then(|exe| verify_or_seal_binary_integrity(&exe, &paths.manifest_path).ok())
@@ -2350,14 +2350,34 @@ struct TraySharedState {
 #[cfg(windows)]
 static TRAY_STATE: OnceLock<TraySharedState> = OnceLock::new();
 
-/// If another RubberAV desktop instance is already running in the system tray, wakes its window
-/// and returns `true` so duplicate tray icons are never spawned.
+/// Spawns a background worker thread with its Win32 thread DACL hardened immediately.
+fn spawn_hardened_worker(f: impl FnOnce() + Send + 'static) {
+    let _ = thread::Builder::new().spawn(move || {
+        let _ = harden_current_thread_dacl();
+        f();
+    });
+}
+
+/// Locates RubberAV's own top-level desktop HWND, verifying PID ownership to defeat window-title spoofing.
 #[cfg(windows)]
 fn find_rubber_main_hwnd() -> windows_sys::Win32::Foundation::HWND {
-    use std::ptr::null;
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     let title_w = to_wide_str("RubberAV v1.4.0");
-    unsafe { FindWindowW(null(), title_w.as_ptr()) }
+    let my_pid = unsafe { GetCurrentProcessId() };
+    let mut cur = null_mut();
+    loop {
+        cur = unsafe { FindWindowExW(null_mut(), cur, null(), title_w.as_ptr()) };
+        if cur.is_null() {
+            return null_mut();
+        }
+        let mut win_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(cur, &mut win_pid) };
+        if win_pid == my_pid {
+            return cur;
+        }
+    }
 }
 
 #[cfg(windows)]

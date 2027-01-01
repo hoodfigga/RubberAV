@@ -316,7 +316,11 @@ pub fn evaluate_domain(
 
     let mut findings = Vec::new();
     for rule in external_domains {
-        if clean == rule.domain || clean.ends_with(&format!(".{}", rule.domain)) {
+        let matched = clean == rule.domain
+            || (clean.len() > rule.domain.len()
+                && clean.ends_with(&rule.domain)
+                && clean.as_bytes()[clean.len() - rule.domain.len() - 1] == b'.');
+        if matched {
             findings.push(
                 Finding::new(
                     rule.rule_id.as_str(),

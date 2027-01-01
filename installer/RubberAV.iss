@@ -68,10 +68,16 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: run
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  ExistingExe: String;
 begin
-  // Stop any existing RubberAV service and tray UI cleanly before upgrading files.
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop RubberAV', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Gracefully stop the LOCAL SYSTEM service (waits up to 5s for SERVICE_STOPPED so SCM
+  // crash-recovery does not respawn rubber.exe mid-upgrade), then close any user tray UI.
+  ExistingExe := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(ExistingExe) then
+    Exec(ExistingExe, 'service stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop RubberAV', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(600);
+  Sleep(400);
   Result := '';
 end;

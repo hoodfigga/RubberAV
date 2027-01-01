@@ -13,7 +13,7 @@
 //! in `rules_hashes.redb` so 100k+ hashes use near-zero RAM during scanning.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -24,9 +24,10 @@ use sha2::{Digest, Sha256};
 
 use crate::exclusions::parse_sha256_hex;
 use crate::signatures::{hex_encode, ExternalPatternRule};
-use crate::util::{write_atomic_safe, zeroize_bytes};
+use crate::util::{ensure_safe_local_mutation_path, hex_nibble, write_atomic_safe, zeroize_bytes};
 
 const MAX_RULES_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FEED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 const FEED_HASHES_TABLE: TableDefinition<&[u8; 32], &str> = TableDefinition::new("feed_hashes");
 const FEED_META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("feed_meta");
@@ -83,6 +84,7 @@ pub struct HashFeedDb {
 
 impl HashFeedDb {
     pub fn open(path: &Path) -> Result<Self, String> {
+        ensure_safe_local_mutation_path(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -123,8 +125,16 @@ impl HashFeedDb {
     /// Imports SHA-256 hashes from a plain list or CSV feed (e.g. MalwareBazaar / Abuse.ch).
     /// Extracts the first valid 64-hex token per non-comment line in a single batched ACID commit.
     pub fn import_feed_file(&self, path: &Path, source_label: &str) -> Result<usize, String> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("Cannot open feed '{}': {e}", path.display()))?;
+        ensure_safe_local_mutation_path(path)?;
+        let f = File::open(path).map_err(|e| format!("Cannot open feed '{}': {e}", path.display()))?;
+        let mut raw = Vec::new();
+        f.take(MAX_FEED_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Cannot read feed '{}': {e}", path.display()))?;
+        if raw.len() as u64 > MAX_FEED_FILE_BYTES {
+            return Err(format!("Feed '{}' exceeds {MAX_FEED_FILE_BYTES} byte limit", path.display()));
+        }
+        let text = String::from_utf8_lossy(&raw);
         self.insert_hashes(&parse_sha256_feed_text(&text, source_label))
     }
 
@@ -301,6 +311,7 @@ pub fn parse_rules_text(text: &str, pack: &mut LoadedRulePack) -> Result<(), Str
 
 /// Generates an Ed25519 signing keypair (`rules_signing.key` and `rules_public.key`).
 pub fn generate_rule_keypair(out_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    ensure_safe_local_mutation_path(out_dir)?;
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let signing_key = SigningKey::generate(&mut OsRng);
     let verifying_key = signing_key.verifying_key();
@@ -308,15 +319,8 @@ pub fn generate_rule_keypair(out_dir: &Path) -> Result<(PathBuf, PathBuf), Strin
     let priv_path = out_dir.join("rules_signing.key");
     let pub_path = out_dir.join("rules_public.key");
 
-    let mut f_priv = File::create(&priv_path).map_err(|e| e.to_string())?;
-    f_priv
-        .write_all(hex_encode(&signing_key.to_bytes()).as_bytes())
-        .map_err(|e| e.to_string())?;
-
-    let mut f_pub = File::create(&pub_path).map_err(|e| e.to_string())?;
-    f_pub
-        .write_all(hex_encode(&verifying_key.to_bytes()).as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_atomic_safe(&priv_path, hex_encode(&signing_key.to_bytes()).as_bytes(), "rkey", true)?;
+    write_atomic_safe(&pub_path, hex_encode(&verifying_key.to_bytes()).as_bytes(), "rpub", true)?;
 
     Ok((priv_path, pub_path))
 }
@@ -338,7 +342,7 @@ pub fn sign_rules_file(rules_file: &Path, priv_key_path: &Path) -> Result<PathBu
     let data = fs::read(rules_file).map_err(|e| e.to_string())?;
     let sig: Signature = signing_key.sign(&data);
     let sig_path = sig_path_for(rules_file);
-    fs::write(&sig_path, hex_encode(&sig.to_bytes())).map_err(|e| e.to_string())?;
+    write_atomic_safe(&sig_path, hex_encode(&sig.to_bytes()).as_bytes(), "rsig", true)?;
     Ok(sig_path)
 }
 
@@ -389,8 +393,8 @@ pub fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     let bytes = cleaned.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for i in (0..bytes.len()).step_by(2) {
-        let hi = nibble(bytes[i]).ok_or_else(|| "Invalid hex digit".to_string())?;
-        let lo = nibble(bytes[i + 1]).ok_or_else(|| "Invalid hex digit".to_string())?;
+        let hi = hex_nibble(bytes[i]).ok_or_else(|| "Invalid hex digit".to_string())?;
+        let lo = hex_nibble(bytes[i + 1]).ok_or_else(|| "Invalid hex digit".to_string())?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
@@ -471,15 +475,6 @@ pub fn test_rules_dir(
         synthetic_detected,
         passed,
     })
-}
-
-fn nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Summary returned by `update_open_threat_feeds` (`rubber rules update`).

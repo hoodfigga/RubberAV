@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::ml::score_lolbin_anomaly;
-use crate::script::extract_decoded_base64;
+use crate::script::{extract_decoded_base64, has_ascii_word};
 use crate::util::{findings_to_json, now_epoch_secs, score_findings};
 #[cfg(windows)]
 use crate::util::{to_wide_str, wide_cstr_to_string};
@@ -543,7 +543,10 @@ fn evaluate_command_line(
     }
 
     // 4. PowerShell download cradle (includes ClickFix `irm`/`iwr https://... | iex`).
-    let has_ps_exec = ["iex", "invoke-expression", "start-process", "saps"].iter().any(|k| lower.contains(k));
+    let has_ps_exec = has_ascii_word(lower, "iex")
+        || has_ascii_word(lower, "saps")
+        || lower.contains("invoke-expression")
+        || lower.contains("start-process");
     let has_ps_dl = ["downloadstring", "downloadfile", "net.webclient", "invoke-webrequest", "invoke-restmethod"]
         .iter()
         .any(|k| lower.contains(k))
@@ -684,7 +687,9 @@ fn evaluate_command_line(
     {
         push("BEH.LOLBIN_CONHOST_HEADLESS", 70, "conhost --headless conceals shell/LOLBin console execution", Some("T1202"));
     }
-    if lower.contains("frombase64string(") && (lower.contains("iex") || lower.contains("invoke-expression")) {
+    if lower.contains("frombase64string(")
+        && (has_ascii_word(lower, "iex") || lower.contains("invoke-expression"))
+    {
         push("BEH.PS_B64_INMEMORY_EXEC", 55, "Inline FromBase64String decoded directly into PowerShell execution", Some("T1027"));
     }
     if (lower.contains("add-type") || lower.contains("dllimport"))
@@ -956,7 +961,7 @@ fn read_registry_run_values(
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
@@ -978,7 +983,7 @@ fn read_registry_run_values(
         let mut name_len = name_buf.len() as u32;
         let mut data_len = data_buf.len() as u32;
         let mut val_type = 0u32;
-        let res = unsafe {
+        let mut res = unsafe {
             RegEnumValueW(
                 hkey,
                 idx,
@@ -990,6 +995,23 @@ fn read_registry_run_values(
                 &mut data_len,
             )
         };
+        // Grow buffer on ERROR_MORE_DATA (up to 128 KiB) so >4 KB Base64 Run-key payloads cannot evade.
+        if res == ERROR_MORE_DATA && (data_len as usize) <= 128 * 1024 && (data_len as usize) > data_buf.len() {
+            data_buf.resize(data_len as usize, 0);
+            name_len = name_buf.len() as u32;
+            res = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    null(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+        }
         if res == ERROR_NO_MORE_ITEMS {
             break;
         }
@@ -1012,36 +1034,108 @@ fn read_registry_run_values(
     out
 }
 
-/// Enumerates loaded interactive user SID hives under `HKEY_USERS` (`S-1-5-21-*`, non-`_Classes`)
-/// so the `LOCAL SYSTEM` Windows Service monitors every logged-in user's `HKCU\...\Run` keys.
+/// Enumerates up to `max_keys` subkey names under `root\subkey` (or directly under `root` when `subkey` is empty).
 #[cfg(windows)]
-fn loaded_user_sid_hives() -> Vec<String> {
+fn enum_registry_subkeys(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    max_keys: u32,
+) -> Vec<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{RegEnumKeyExW, HKEY_USERS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ,
+    };
+
+    let (hkey, close_after) = if subkey.is_empty() {
+        (root, false)
+    } else {
+        let wide = to_wide_str(subkey);
+        let mut h: HKEY = null_mut();
+        if unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut h) } != ERROR_SUCCESS
+            || h.is_null()
+        {
+            return Vec::new();
+        }
+        (h, true)
+    };
 
     let mut out = Vec::new();
     let mut idx = 0u32;
     let mut buf = [0u16; 256];
-    loop {
+    while idx < max_keys {
         let mut len = buf.len() as u32;
         let st = unsafe {
-            RegEnumKeyExW(HKEY_USERS, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+            RegEnumKeyExW(hkey, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
         };
         if st == ERROR_NO_MORE_ITEMS {
             break;
         }
         if st == ERROR_SUCCESS {
-            let name = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-            if name.starts_with("S-1-5-21-") && !name.ends_with("_Classes") {
-                out.push(name);
-            }
+            out.push(OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned());
         }
         idx += 1;
     }
+    if close_after {
+        unsafe { RegCloseKey(hkey) };
+    }
     out
+}
+
+/// Shared zero-polling `RegNotifyChangeKeyValue` loop with guaranteed handle cleanup.
+#[cfg(windows)]
+fn watch_registry_loop(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    watch_subtree: bool,
+    notify_filter: u32,
+    stop_event: usize,
+    stop_flag: &AtomicBool,
+    mut on_change: impl FnMut(),
+) {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if reg_event.is_null() {
+        unsafe { RegCloseKey(hkey) };
+        return;
+    }
+    while !stop_flag.load(Ordering::Relaxed) {
+        unsafe { ResetEvent(reg_event) };
+        if unsafe {
+            RegNotifyChangeKeyValue(hkey, i32::from(watch_subtree), notify_filter, reg_event, 1)
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
+        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        on_change();
+    }
+    unsafe {
+        CloseHandle(reg_event);
+        RegCloseKey(hkey);
+    }
+}
+
+/// Enumerates loaded interactive user SID hives under `HKEY_USERS` (`S-1-5-21-*`, non-`_Classes`)
+/// so the `LOCAL SYSTEM` Windows Service monitors every logged-in user's `HKCU\...\Run` keys.
+#[cfg(windows)]
+fn loaded_user_sid_hives() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::HKEY_USERS;
+    enum_registry_subkeys(HKEY_USERS, "", 512)
+        .into_iter()
+        .filter(|name| name.starts_with("S-1-5-21-") && !name.ends_with("_Classes"))
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -1436,12 +1530,6 @@ where
         }
     }
 
-    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if reg_event.is_null() {
-        unsafe { RegCloseKey(hkey) };
-        return 0;
-    }
-
     let mut baseline = if created_later {
         HashMap::new()
     } else {
@@ -1467,93 +1555,38 @@ where
         baseline = current;
     }
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(reg_event) };
-        let res = unsafe {
-            RegNotifyChangeKeyValue(hkey, 0, REG_NOTIFY_CHANGE_LAST_SET, reg_event, 1)
-        };
-        if res != ERROR_SUCCESS {
-            break;
-        }
-
-        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        if wait != WAIT_OBJECT_0 {
-            break;
-        }
-
+    watch_registry_loop(hkey, false, REG_NOTIFY_CHANGE_LAST_SET, stop_event, &stop_flag, || {
         let current = read_registry_run_values(root, subkey);
         for (name, val) in &current {
-            if let Some(req) = value_filter
-                && !name.eq_ignore_ascii_case(req)
-            {
+            if value_filter.is_some_and(|req| !name.eq_ignore_ascii_case(req)) {
                 continue;
             }
             if baseline.get(name) != Some(val) {
                 changes += 1;
-                let alert = evaluate_persistence_entry(&PersistenceEntry {
+                on_alert(evaluate_persistence_entry(&PersistenceEntry {
                     key_path: key_display.to_string(),
                     value_name: name.clone(),
                     value_data: val.clone(),
-                });
-                on_alert(alert);
+                }));
             }
         }
         baseline = current;
-    }
-
-    unsafe {
-        CloseHandle(reg_event);
-        RegCloseKey(hkey);
-    }
+    });
     changes
 }
 
 #[cfg(windows)]
 fn read_ifeo_debuggers(ifeo_subkey: &str) -> HashMap<String, String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-    };
-
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let mut out = HashMap::new();
-    let wide_sub = to_wide_str(ifeo_subkey);
-    let mut hkey: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) }
-        != ERROR_SUCCESS
-        || hkey.is_null()
-    {
-        return out;
-    }
-    let mut idx = 0u32;
-    let mut buf = [0u16; 256];
-    loop {
-        let mut len = buf.len() as u32;
-        let st = unsafe {
-            RegEnumKeyExW(hkey, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
-        };
-        if st == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if st == ERROR_SUCCESS {
-            let sub_name = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-            let full_sub = format!("{ifeo_subkey}\\{sub_name}");
-            let vals = read_registry_run_values(HKEY_LOCAL_MACHINE, &full_sub);
-            for (k, v) in vals {
-                if k.eq_ignore_ascii_case("Debugger") || k.eq_ignore_ascii_case("MonitorProcess") {
-                    out.insert(format!("{sub_name}\\{k}"), v);
-                }
+    for sub_name in enum_registry_subkeys(HKEY_LOCAL_MACHINE, ifeo_subkey, 4096) {
+        let full_sub = format!("{ifeo_subkey}\\{sub_name}");
+        for (k, v) in read_registry_run_values(HKEY_LOCAL_MACHINE, &full_sub) {
+            if k.eq_ignore_ascii_case("Debugger") || k.eq_ignore_ascii_case("MonitorProcess") {
+                out.insert(format!("{sub_name}\\{k}"), v);
             }
         }
-        idx += 1;
     }
-    unsafe { RegCloseKey(hkey) };
     out
 }
 
@@ -1566,14 +1599,11 @@ fn watch_ifeo_debugger_key<F>(
 where
     F: Fn(BehaviorAlert) + Send + Sync,
 {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY,
-        KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+        RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ,
+        REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
     };
 
     const IFEO_SUB: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
@@ -1586,62 +1616,42 @@ where
     {
         return 0;
     }
-    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if reg_event.is_null() {
-        unsafe { RegCloseKey(hkey) };
-        return 0;
-    }
 
     let mut baseline = read_ifeo_debuggers(IFEO_SUB);
     let mut changes = 0u64;
-    while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(reg_event) };
-        if unsafe {
-            RegNotifyChangeKeyValue(
-                hkey,
-                1,
-                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                reg_event,
-                1,
-            )
-        } != ERROR_SUCCESS
-        {
-            break;
-        }
-        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let current = read_ifeo_debuggers(IFEO_SUB);
-        for (name, val) in &current {
-            if baseline.get(name) != Some(val) {
-                changes += 1;
-                let mut alert = evaluate_persistence_entry(&PersistenceEntry {
-                    key_path: format!("HKLM\\{IFEO_SUB}"),
-                    value_name: name.clone(),
-                    value_data: val.clone(),
-                });
-                alert.findings.push(
-                    Finding::new(
-                        "BEH.PERSISTENCE_IFEO_DEBUGGER",
-                        Category::Behavior,
-                        45,
-                        format!("IFEO Debugger hijack registered at '{name}'"),
-                    )
-                    .with_mitre("T1546.012"),
-                );
-                alert.score = score_findings(&alert.findings);
-                alert.severity = Severity::from_score(alert.score);
-                on_alert(alert);
+    watch_registry_loop(
+        hkey,
+        true,
+        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+        stop_event,
+        &stop_flag,
+        || {
+            let current = read_ifeo_debuggers(IFEO_SUB);
+            for (name, val) in &current {
+                if baseline.get(name) != Some(val) {
+                    changes += 1;
+                    let mut alert = evaluate_persistence_entry(&PersistenceEntry {
+                        key_path: format!("HKLM\\{IFEO_SUB}"),
+                        value_name: name.clone(),
+                        value_data: val.clone(),
+                    });
+                    alert.findings.push(
+                        Finding::new(
+                            "BEH.PERSISTENCE_IFEO_DEBUGGER",
+                            Category::Behavior,
+                            45,
+                            format!("IFEO Debugger hijack registered at '{name}'"),
+                        )
+                        .with_mitre("T1546.012"),
+                    );
+                    alert.score = score_findings(&alert.findings);
+                    alert.severity = Severity::from_score(alert.score);
+                    on_alert(alert);
+                }
             }
-        }
-        baseline = current;
-    }
-    unsafe {
-        CloseHandle(reg_event);
-        RegCloseKey(hkey);
-    }
+            baseline = current;
+        },
+    );
     changes
 }
 
@@ -1650,48 +1660,19 @@ fn read_com_clsid_servers(
     root: windows_sys::Win32::System::Registry::HKEY,
     classes_subkey: &str,
 ) -> HashMap<String, String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ,
-    };
-
     let mut out = HashMap::new();
     let clsid_sub = format!("{classes_subkey}\\CLSID");
-    let wide_clsid = to_wide_str(&clsid_sub);
-    let mut hkey: HKEY = null_mut();
-    if unsafe { RegOpenKeyExW(root, wide_clsid.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS
-        || hkey.is_null()
-    {
-        return out;
-    }
-    let mut idx = 0u32;
-    let mut buf = [0u16; 256];
-    while idx < 512 {
-        let mut len = buf.len() as u32;
-        let st = unsafe {
-            RegEnumKeyExW(hkey, idx, buf.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
-        };
-        if st == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if st == ERROR_SUCCESS {
-            let guid = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-            for srv in ["InprocServer32", "LocalServer32"] {
-                let srv_sub = format!("{clsid_sub}\\{guid}\\{srv}");
-                let vals = read_registry_run_values(root, &srv_sub);
-                if let Some(def_val) = vals.get("")
-                    && !def_val.trim().is_empty()
-                {
-                    out.insert(format!("{guid}\\{srv}"), def_val.clone());
-                }
+    for guid in enum_registry_subkeys(root, &clsid_sub, 4096) {
+        for srv in ["InprocServer32", "LocalServer32"] {
+            let srv_sub = format!("{clsid_sub}\\{guid}\\{srv}");
+            let vals = read_registry_run_values(root, &srv_sub);
+            if let Some(def_val) = vals.get("")
+                && !def_val.trim().is_empty()
+            {
+                out.insert(format!("{guid}\\{srv}"), def_val.clone());
             }
         }
-        idx += 1;
     }
-    unsafe { RegCloseKey(hkey) };
     out
 }
 
@@ -1707,14 +1688,11 @@ fn watch_com_clsid_hijack<F>(
 where
     F: Fn(BehaviorAlert) + Send + Sync,
 {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, KEY_NOTIFY, KEY_READ,
-        REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+        RegOpenKeyExW, HKEY, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
+        REG_NOTIFY_CHANGE_NAME,
     };
 
     let root = root_raw as HKEY;
@@ -1726,75 +1704,55 @@ where
     {
         return 0;
     }
-    let reg_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if reg_event.is_null() {
-        unsafe { RegCloseKey(hkey) };
-        return 0;
-    }
 
     let mut baseline = read_com_clsid_servers(root, classes_subkey);
     let mut changes = 0u64;
-    while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(reg_event) };
-        if unsafe {
-            RegNotifyChangeKeyValue(
-                hkey,
-                1,
-                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                reg_event,
-                1,
-            )
-        } != ERROR_SUCCESS
-        {
-            break;
-        }
-        let handles: [HANDLE; 2] = [reg_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait != WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        let current = read_com_clsid_servers(root, classes_subkey);
-        for (name, val) in &current {
-            if baseline.get(name) != Some(val) {
-                let low = val.to_ascii_lowercase();
-                let risky = [
-                    "\\users\\public\\", "\\temp\\", "\\tmp\\", "\\downloads\\",
-                    "\\appdata\\roaming\\", "powershell", "cmd.exe", "mshta",
-                    "wscript", "cscript", "rundll32", "regsvr32", "scrobj.dll",
-                ]
-                .iter()
-                .any(|k| low.contains(k));
-                if risky {
-                    changes += 1;
-                    let findings = vec![
-                        Finding::new(
-                            "BEH.PERSISTENCE_COM_HIJACK",
-                            Category::Behavior,
-                            75,
-                            format!("User-hive COM InprocServer32/LocalServer32 hijack '{name}' -> '{val}'"),
-                        )
-                        .with_mitre("T1546.015"),
-                    ];
-                    on_alert(BehaviorAlert {
-                        timestamp: now_epoch_secs(),
-                        source: "registry_persistence",
-                        pid: None,
-                        subject: format!("{key_display}\\CLSID\\{name}"),
-                        detail_line: val.clone(),
-                        score: 75,
-                        severity: Severity::Malicious,
-                        findings,
-                        terminated: false,
-                    });
+    watch_registry_loop(
+        hkey,
+        true,
+        REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+        stop_event,
+        &stop_flag,
+        || {
+            let current = read_com_clsid_servers(root, classes_subkey);
+            for (name, val) in &current {
+                if baseline.get(name) != Some(val) {
+                    let low = val.to_ascii_lowercase();
+                    let risky = [
+                        "\\users\\public\\", "\\temp\\", "\\tmp\\", "\\downloads\\",
+                        "\\appdata\\roaming\\", "powershell", "cmd.exe", "mshta",
+                        "wscript", "cscript", "rundll32", "regsvr32", "scrobj.dll",
+                    ]
+                    .iter()
+                    .any(|k| low.contains(k));
+                    if risky {
+                        changes += 1;
+                        let findings = vec![
+                            Finding::new(
+                                "BEH.PERSISTENCE_COM_HIJACK",
+                                Category::Behavior,
+                                75,
+                                format!("User-hive COM InprocServer32/LocalServer32 hijack '{name}' -> '{val}'"),
+                            )
+                            .with_mitre("T1546.015"),
+                        ];
+                        on_alert(BehaviorAlert {
+                            timestamp: now_epoch_secs(),
+                            source: "registry_persistence",
+                            pid: None,
+                            subject: format!("{key_display}\\CLSID\\{name}"),
+                            detail_line: val.clone(),
+                            score: 75,
+                            severity: Severity::Malicious,
+                            findings,
+                            terminated: false,
+                        });
+                    }
                 }
             }
-        }
-        baseline = current;
-    }
-    unsafe {
-        CloseHandle(reg_event);
-        RegCloseKey(hkey);
-    }
+            baseline = current;
+        },
+    );
     changes
 }
 
@@ -1815,10 +1773,20 @@ where
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     let mut children: Vec<JoinHandle<u64>> = Vec::new();
+    let mut reaped_changes = 0u64;
     while !stop_flag.load(Ordering::Relaxed) {
         let wait = unsafe { WaitForSingleObject(stop_event as HANDLE, 500) };
         if wait == WAIT_OBJECT_0 || stop_flag.load(Ordering::Relaxed) {
             break;
+        }
+        // Reap finished dynamic watcher threads so multi-user/RDP hive reloads never leak handles.
+        let mut ci = 0;
+        while ci < children.len() {
+            if children[ci].is_finished() {
+                reaped_changes += children.swap_remove(ci).join().unwrap_or(0);
+            } else {
+                ci += 1;
+            }
         }
         let live = loaded_user_sid_hives();
         let live_set: HashSet<&str> = live.iter().map(String::as_str).collect();
@@ -1879,7 +1847,7 @@ where
             }
         }
     }
-    children.into_iter().filter_map(|h| h.join().ok()).sum()
+    reaped_changes + children.into_iter().filter_map(|h| h.join().ok()).sum::<u64>()
 }
 
 #[cfg(windows)]
@@ -1892,158 +1860,70 @@ fn watch_scheduled_tasks_dir<F>(
 where
     F: Fn(BehaviorAlert) + Send + Sync,
 {
-    use std::ffi::OsString;
-    use std::mem::zeroed;
-    use std::os::windows::ffi::OsStringExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
-        FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, WaitForMultipleObjects, INFINITE,
+        FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_RENAMED_NEW_NAME,
     };
 
-    let wide_dir = crate::util::to_wide_path(tasks_dir);
-    let dir_handle = unsafe {
-        CreateFileW(
-            wide_dir.as_ptr(),
-            FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            null_mut(),
-        )
-    };
-    if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null() {
-        return 0;
-    }
-
-    let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if io_event.is_null() {
-        unsafe { CloseHandle(dir_handle) };
-        return 0;
-    }
-
-    let mut buf = vec![0u8; 32 * 1024];
+    let (ready_tx, _ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let mut recent: HashMap<String, u64> = HashMap::new();
     let mut changes = 0u64;
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        unsafe { ResetEvent(io_event) };
-        let mut ov: OVERLAPPED = unsafe { zeroed() };
-        ov.hEvent = io_event;
-        let mut bytes_ret = 0u32;
-
-        let ok = unsafe {
-            ReadDirectoryChangesW(
-                dir_handle,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                1,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_CREATION,
-                &mut bytes_ret,
-                &mut ov,
-                None,
-            )
-        };
-        if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            break;
-        }
-
-        let handles: [HANDLE; 2] = [io_event, stop_event as HANDLE];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) {
-            unsafe { CancelIoEx(dir_handle, &ov) };
-            break;
-        }
-        if wait != WAIT_OBJECT_0 {
-            unsafe { CancelIoEx(dir_handle, &ov) };
-            break;
-        }
-
-        let mut transferred = 0u32;
-        if unsafe { GetOverlappedResult(dir_handle, &ov, &mut transferred, 0) } == 0
-            || transferred == 0
-        {
-            continue;
-        }
-
-        let mut offset = 0usize;
-        let limit = (transferred as usize).min(buf.len());
-        while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= limit {
-            let fni = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
-            let name_bytes = fni.FileNameLength as usize;
-            let name_start = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
-            if name_start + name_bytes <= limit
-                && matches!(
-                    fni.Action,
-                    FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
-                )
-            {
-                let u16s: Vec<u16> = buf[name_start..name_start + name_bytes]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect();
-                let rel = OsString::from_wide(&u16s).to_string_lossy().into_owned();
-                let key = rel.to_ascii_lowercase();
-                let now = now_epoch_secs();
-                if recent.len() > 256 {
-                    recent.retain(|_, &mut ts| now.saturating_sub(ts) <= 10);
-                }
-                if recent.get(&key).is_none_or(|&ts| now.saturating_sub(ts) >= 2) {
-                    let full = tasks_dir.join(&rel);
-                    let raw = std::fs::read(&full)
+    crate::watcher::watch_dir_overlapped(
+        tasks_dir,
+        true,
+        stop_event,
+        &stop_flag,
+        &ready_tx,
+        |action, full| {
+            if !matches!(
+                action,
+                FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
+            ) {
+                return;
+            }
+            let rel = full
+                .strip_prefix(tasks_dir)
+                .unwrap_or(&full)
+                .to_string_lossy()
+                .into_owned();
+            let key = rel.to_ascii_lowercase();
+            let now = now_epoch_secs();
+            if recent.len() > 256 {
+                recent.retain(|_, &mut ts| now.saturating_sub(ts) <= 10);
+            }
+            if recent.get(&key).is_some_and(|&ts| now.saturating_sub(ts) < 2) {
+                return;
+            }
+            let raw = crate::util::read_file_capped(&full, 512 * 1024, true)
+                .ok()
+                .filter(|b| !b.is_empty())
+                .or_else(|| {
+                    thread::sleep(Duration::from_millis(80));
+                    crate::util::read_file_capped(&full, 512 * 1024, true)
                         .ok()
                         .filter(|b| !b.is_empty())
-                        .or_else(|| {
-                            thread::sleep(Duration::from_millis(80));
-                            std::fs::read(&full).ok().filter(|b| !b.is_empty())
-                        });
-                    if let Some(bytes) = raw {
-                        let xml = crate::etw::decode_task_xml_bytes(&bytes);
-                        let actions = crate::etw::parse_scheduled_task_xml(&xml);
-                        if !actions.is_empty() {
-                            recent.insert(key, now);
-                        }
-                        for action in actions {
-                            let mut alert = evaluate_persistence_entry(&PersistenceEntry {
-                                key_path: format!("ScheduledTask\\{rel}"),
-                                value_name: rel.clone(),
-                                value_data: action,
-                            });
-                            if alert.severity == Severity::Malicious {
-                                alert.source = "tasks_watch";
-                                changes += 1;
-                                on_alert(alert);
-                            }
-                        }
+                });
+            if let Some(bytes) = raw {
+                let xml = crate::etw::decode_task_xml_bytes(&bytes);
+                let actions = crate::etw::parse_scheduled_task_xml(&xml);
+                if !actions.is_empty() {
+                    recent.insert(key, now);
+                }
+                for act in actions {
+                    let mut alert = evaluate_persistence_entry(&PersistenceEntry {
+                        key_path: format!("ScheduledTask\\{rel}"),
+                        value_name: rel.clone(),
+                        value_data: act,
+                    });
+                    if alert.severity == Severity::Malicious {
+                        alert.source = "tasks_watch";
+                        changes += 1;
+                        on_alert(alert);
                     }
                 }
             }
-            if fni.NextEntryOffset == 0 {
-                break;
-            }
-            offset = offset.saturating_add(fni.NextEntryOffset as usize);
-        }
-    }
-
-    unsafe {
-        CloseHandle(io_event);
-        CloseHandle(dir_handle);
-    }
+        },
+    );
     changes
 }
 

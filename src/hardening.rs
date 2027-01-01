@@ -156,7 +156,11 @@ fn with_sddl_descriptor<R>(
 #[cfg(windows)]
 pub fn harden_directory_acl(dir: &Path) -> Result<String, String> {
     let user_sid = current_user_sid_string()?;
-    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
+    let sddl = if user_sid == "S-1-5-18" {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string()
+    } else {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})")
+    };
     apply_dir_sddl(dir, &sddl)?;
     Ok(sddl)
 }
@@ -283,12 +287,17 @@ pub fn verify_or_seal_binary_integrity(
     binary_path: &Path,
     manifest_path: &Path,
 ) -> Result<IntegrityStatus, String> {
+    use std::io::Read;
+    ensure_safe_local_mutation_path(binary_path)?;
+    ensure_safe_local_mutation_path(manifest_path)?;
     let bytes = fs::read(binary_path)
         .map_err(|e| format!("Cannot read binary '{}': {e}", binary_path.display()))?;
     let actual_hex = hex_encode(&sha256_bytes(&bytes));
 
     if manifest_path.exists() {
-        let sealed = fs::read(manifest_path).map_err(|e| e.to_string())?;
+        let f = fs::File::open(manifest_path).map_err(|e| e.to_string())?;
+        let mut sealed = Vec::new();
+        f.take(64 * 1024).read_to_end(&mut sealed).map_err(|e| e.to_string())?;
         let plain = dpapi_unprotect(&sealed)?;
         let expected_hex = String::from_utf8_lossy(&plain).trim().to_string();
         if ct_eq(expected_hex.as_bytes(), actual_hex.as_bytes()) {

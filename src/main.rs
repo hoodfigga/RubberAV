@@ -165,13 +165,13 @@ fn all_user_service_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
                 r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
             ] {
                 let d = p.join(sub);
-                if d.is_dir() {
+                if d.is_dir() && !rubber::util::has_symlink_or_junction_in_ancestry(&d) {
                     watch_dirs.push(d);
                 }
             }
             for sub in ["Documents", "Desktop", "Pictures"] {
                 let d = p.join(sub);
-                if d.is_dir() {
+                if d.is_dir() && !rubber::util::has_symlink_or_junction_in_ancestry(&d) {
                     ransom_dirs.push(d);
                 }
             }
@@ -182,7 +182,7 @@ fn all_user_service_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup",
     ] {
         let p = PathBuf::from(global_dir);
-        if p.is_dir() {
+        if p.is_dir() && !rubber::util::has_symlink_or_junction_in_ancestry(&p) {
             watch_dirs.push(p);
         }
     }

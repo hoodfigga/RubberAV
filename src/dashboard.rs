@@ -358,9 +358,10 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
     let path = parts[1].split('?').next().unwrap_or("/");
 
     let mut token_hdr = String::new();
-    let mut host_hdr = String::new();
+    let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
+    let mut duplicate_security_hdr = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
@@ -368,17 +369,25 @@ fn handle_client(mut stream: TcpStream, ctx: &DashboardContext) {
             if key.eq_ignore_ascii_case("x-rubber-token") {
                 token_hdr = val.to_string();
             } else if key.eq_ignore_ascii_case("host") {
-                host_hdr = val.to_string();
+                if host_hdr.replace(val.to_string()).is_some() {
+                    duplicate_security_hdr = true;
+                }
             } else if key.eq_ignore_ascii_case("origin") {
-                origin_hdr = Some(val.to_string());
+                if origin_hdr.replace(val.to_string()).is_some() {
+                    duplicate_security_hdr = true;
+                }
             } else if key.eq_ignore_ascii_case("sec-fetch-site") {
                 sec_fetch_site = Some(val.to_string());
             }
         }
     }
 
-    // Defeat DNS rebinding & missing-Host smuggling on all endpoints.
-    if !is_allowed_dashboard_host(&host_hdr, ctx.bound_port) {
+    // Defeat DNS rebinding, duplicate-Host/Origin header smuggling, and cross-origin requests.
+    if duplicate_security_hdr
+        || !host_hdr
+            .as_deref()
+            .is_some_and(|h| is_allowed_dashboard_host(h, ctx.bound_port))
+    {
         write_http(
             &mut stream,
             "403 Forbidden",

@@ -2,7 +2,7 @@
 //! volatile key zeroization, atomic temp-file writes, Win32 UTF-16 helpers, and JSON helpers.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +63,24 @@ pub fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
 pub fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let slice = buf.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Panic-free little-endian `u64` reader for untrusted binary formats.
+#[inline]
+pub fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let slice: [u8; 8] = buf.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+/// Parses a single ASCII hex digit into its `0..=15` nibble value.
+#[inline]
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Generates a non-zero CSPRNG `u64` token (used for authenticating internal IPC/window messages).
@@ -249,28 +267,65 @@ pub fn score_findings(findings: &[Finding]) -> u32 {
 }
 
 pub fn findings_to_json(findings: &[Finding], include_category: bool) -> String {
-    let mut out = String::with_capacity(findings.len() * 96);
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(findings.len() * 96 + 2);
     out.push('[');
     for (i, f) in findings.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("{{\"rule_id\":\"{}\",", json_escape(&f.rule_id)));
+        let _ = write!(out, "{{\"rule_id\":\"{}\",", json_escape(&f.rule_id));
         if include_category {
-            out.push_str(&format!("\"category\":\"{}\",", f.category.as_str()));
+            let _ = write!(out, "\"category\":\"{}\",", f.category.as_str());
         }
-        out.push_str(&format!(
-            "\"score\":{},\"mitre\":{},\"detail\":\"{}\"}}",
-            f.score,
-            f.mitre
-                .as_deref()
-                .map(|m| format!("\"{}\"", json_escape(m)))
-                .unwrap_or_else(|| "null".to_string()),
-            json_escape(&f.detail),
-        ));
+        let _ = write!(out, "\"score\":{},\"mitre\":", f.score);
+        match f.mitre.as_deref() {
+            Some(m) => {
+                let _ = write!(out, "\"{}\"", json_escape(m));
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"detail\":\"{}\"}}", json_escape(&f.detail));
     }
     out.push(']');
     out
+}
+
+/// Reads up to `max_bytes` from `path`; when `no_reparse` is true, refuses symlinks/junctions
+/// on the opened handle (`FILE_FLAG_OPEN_REPARSE_POINT` on Windows) to defeat TOCTOU swaps.
+pub fn read_file_capped(path: &Path, max_bytes: u64, no_reparse: bool) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    if no_reparse {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    if no_reparse {
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused non-regular file or symlink",
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Decodes raw little-endian UTF-16 byte pairs into a Rust `String`.
+pub fn decode_utf16le(bytes: &[u8]) -> String {
+    let u16s: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16_lossy(&u16s)
 }
 
 #[cfg(windows)]

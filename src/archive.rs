@@ -9,32 +9,50 @@ use std::path::Path;
 use flate2::read::{DeflateDecoder, GzDecoder};
 
 use crate::scanner::{ScanConfig, ScanEngine};
+use crate::util::{read_u16_le, read_u32_le, read_u64_le};
 use crate::verdict::{Category, Finding};
+
+/// Locates the ZIP End of Central Directory (EOCD) record across the full 64 KiB ZIP comment window.
+fn find_zip_eocd(data: &[u8]) -> Option<usize> {
+    if data.len() < 22 {
+        return None;
+    }
+    let min_eocd = data.len().saturating_sub(22 + 65535);
+    (min_eocd..=data.len() - 22)
+        .rev()
+        .find(|&i| {
+            &data[i..i + 4] == b"PK\x05\x06"
+                && (read_u16(data, i + 20) as usize) == data.len() - (i + 22)
+        })
+        // Fallback for polyglot / trailing-overlay ZIPs that append junk after EOCD.
+        .or_else(|| {
+            (min_eocd..=data.len() - 22).rev().find(|&i| {
+                &data[i..i + 4] == b"PK\x05\x06"
+                    && (read_u32(data, i + 16) as usize)
+                        .checked_add(read_u32(data, i + 12) as usize)
+                        .is_some_and(|end| end <= i)
+            })
+        })
+}
 
 pub fn looks_like_zip(data: &[u8]) -> bool {
     if data.len() >= 4 && &data[0..4] == b"PK\x03\x04" {
         return true;
     }
-    // Also detect polyglot / prepended-header ZIPs (e.g. GIF89a + ZIP) via valid EOCD + CD magic.
-    if data.len() < 22 {
+    // Also detect polyglot / prepended-header ZIPs (e.g. GIF89a + ZIP) across the full 64 KiB EOCD window.
+    let Some(eocd) = find_zip_eocd(data) else {
         return false;
-    }
-    let min_eocd = data.len().saturating_sub(22 + 4096);
-    for i in (min_eocd..=data.len() - 22).rev() {
-        if &data[i..i + 4] == b"PK\x05\x06" {
-            let cd_sz = read_u32(data, i + 12) as usize;
-            let cd_off = read_u32(data, i + 16) as usize;
-            if cd_sz >= 46
-                && let Some(actual_cd) = i.checked_sub(cd_sz)
-                && actual_cd >= cd_off
-                && actual_cd + 4 <= data.len()
-                && &data[actual_cd..actual_cd + 4] == b"PK\x01\x02"
-            {
-                return true;
-            }
-        }
-    }
-    false
+    };
+    let cd_sz = read_u32(data, eocd + 12) as usize;
+    let cd_off = read_u32(data, eocd + 16) as usize;
+    cd_sz >= 46
+        && eocd
+            .checked_sub(cd_sz)
+            .is_some_and(|actual_cd| {
+                actual_cd >= cd_off
+                    && actual_cd.checked_add(4).is_some_and(|end| end <= data.len())
+                    && &data[actual_cd..actual_cd + 4] == b"PK\x01\x02"
+            })
 }
 
 pub fn looks_like_gzip(data: &[u8]) -> bool {
@@ -56,25 +74,7 @@ pub(crate) struct ZipEntryInfo {
 /// Parses Central Directory + validates every Local File Header in memory (no filesystem extraction).
 /// Returns `(total_declared_entries, parsed_entries_up_to_max)`.
 pub(crate) fn parse_zip_directory(data: &[u8], max_entries: usize) -> Option<(usize, Vec<ZipEntryInfo>)> {
-    if data.len() < 22 {
-        return None;
-    }
-    let min_eocd = data.len().saturating_sub(22 + 65535);
-    let eocd_pos = (min_eocd..=data.len() - 22)
-        .rev()
-        .find(|&i| {
-            &data[i..i + 4] == b"PK\x05\x06"
-                && (read_u16(data, i + 20) as usize) == data.len() - (i + 22)
-        })
-        // Fallback for polyglot / trailing-overlay ZIPs that append junk after EOCD.
-        .or_else(|| {
-            (min_eocd..=data.len() - 22).rev().find(|&i| {
-                &data[i..i + 4] == b"PK\x05\x06"
-                    && (read_u32(data, i + 16) as usize)
-                        .checked_add(read_u32(data, i + 12) as usize)
-                        .is_some_and(|end| end <= i)
-            })
-        })?;
+    let eocd_pos = find_zip_eocd(data)?;
 
     let mut total_entries = read_u16(data, eocd_pos + 10) as u64;
     let mut cd_size = read_u32(data, eocd_pos + 12) as u64;
@@ -99,10 +99,10 @@ pub(crate) fn parse_zip_directory(data: &[u8], max_entries: usize) -> Option<(us
     let mut cd_start = usize::try_from(cd_offset).ok()?;
     let mut base_delta = 0usize;
     // Support prepended-prefix polyglot ZIPs (e.g. GIF/JPEG/SFX + ZIP) where actual CD is shifted by prefix length.
-    if cd_start + 4 > data.len() || &data[cd_start..cd_start + 4] != b"PK\x01\x02" {
+    if cd_start.checked_add(4).is_none_or(|e| e > data.len()) || &data[cd_start..cd_start + 4] != b"PK\x01\x02" {
         if let Some(actual_cd) = eocd_pos.checked_sub(cd_sz_usize)
             && actual_cd >= cd_start
-            && actual_cd + 4 <= data.len()
+            && actual_cd.checked_add(4).is_some_and(|e| e <= data.len())
             && &data[actual_cd..actual_cd + 4] == b"PK\x01\x02"
         {
             base_delta = actual_cd - cd_start;
@@ -405,7 +405,11 @@ pub fn scan_gzip_bytes(
         buf.truncate(read_cap as usize);
     }
 
-    let inner_name = container_label.trim_end_matches(".gz");
+    let inner_name = if container_label.len() > 3 && container_label[container_label.len() - 3..].eq_ignore_ascii_case(".gz") {
+        &container_label[..container_label.len() - 3]
+    } else {
+        container_label
+    };
     let mut inner_findings = Vec::new();
     engine.inspect_buffer(Path::new(inner_name), &buf, depth + 1, cfg, &mut inner_findings);
     for mut f in inner_findings {
@@ -445,16 +449,13 @@ fn parse_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, lfh_off: &m
 }
 
 fn read_u16(b: &[u8], off: usize) -> u16 {
-    crate::util::read_u16_le(b, off).unwrap_or(0)
+    read_u16_le(b, off).unwrap_or(0)
 }
 
 fn read_u32(b: &[u8], off: usize) -> u32 {
-    crate::util::read_u32_le(b, off).unwrap_or(0)
+    read_u32_le(b, off).unwrap_or(0)
 }
 
 fn read_u64(b: &[u8], off: usize) -> u64 {
-    b.get(off..off.saturating_add(8))
-        .and_then(|s| s.try_into().ok())
-        .map(u64::from_le_bytes)
-        .unwrap_or(0)
+    read_u64_le(b, off).unwrap_or(0)
 }

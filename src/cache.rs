@@ -12,7 +12,7 @@ use crate::util::{ensure_safe_local_mutation_path, now_epoch_secs};
 use crate::verdict::{Category, FileKind, Finding, Verdict};
 
 /// Bump whenever detection rules or scoring logic change to invalidate stale cached verdicts.
-pub const RULES_VERSION: u32 = 3;
+pub const RULES_VERSION: u32 = 4;
 
 /// Cached Authenticode trust entries expire after 7 days so revoked certs are re-checked.
 const CERT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;

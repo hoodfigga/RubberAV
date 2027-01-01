@@ -8,7 +8,7 @@ use std::path::Path;
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::signatures::hex_encode;
-use crate::util::{ensure_safe_local_mutation_path, is_unc_or_device_path, path_matches_prefix};
+use crate::util::{ensure_safe_local_mutation_path, hex_nibble, is_unc_or_device_path, path_matches_prefix};
 
 const HASH_EXCLUSIONS: TableDefinition<&[u8; 32], &str> = TableDefinition::new("hash_exclusions");
 const PATH_EXCLUSIONS: TableDefinition<&str, &str> = TableDefinition::new("path_exclusions");
@@ -170,15 +170,6 @@ pub fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], String> {
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Blocks wildcards, relative escapes, and drive-root exclusions (e.g. `C:\`, `*`).

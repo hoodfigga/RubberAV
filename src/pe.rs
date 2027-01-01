@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::util::{read_u16_le as read_u16, read_u32_le as read_u32, read_u64_le as read_u64};
 use crate::verdict::{Category, Finding};
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -595,21 +596,6 @@ fn rva_to_offset(rva: u32, sections: &[PeSection]) -> Option<usize> {
         }
     }
     None
-}
-
-fn read_u16(data: &[u8], off: usize) -> Option<u16> {
-    let slice: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
-    Some(u16::from_le_bytes(slice))
-}
-
-fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-    let slice: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(slice))
-}
-
-fn read_u64(data: &[u8], off: usize) -> Option<u64> {
-    let slice: [u8; 8] = data.get(off..off.checked_add(8)?)?.try_into().ok()?;
-    Some(u64::from_le_bytes(slice))
 }
 
 fn read_cstr(data: &[u8], off: usize, max_len: usize) -> String {

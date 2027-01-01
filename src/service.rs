@@ -87,8 +87,8 @@ impl ServiceRuntimeStatus {
     }
 
     pub fn read_from(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        Self::parse(&text)
+        let buf = crate::util::read_file_capped(path, 16 * 1024, true).ok()?;
+        Self::parse(&String::from_utf8_lossy(&buf))
     }
 }
 
@@ -392,21 +392,33 @@ pub fn start_service() -> Result<(), String> {
 #[cfg(windows)]
 pub fn stop_service() -> Result<(), String> {
     use std::mem::zeroed;
-    use windows_sys::Win32::Foundation::GetLastError;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_NOT_ACTIVE};
     use windows_sys::Win32::System::Services::{
-        ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS, SERVICE_STOP,
+        ControlService, QueryServiceStatus, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+        SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
     };
 
-    with_service(SERVICE_STOP, None, |svc| {
+    with_service(SERVICE_STOP | SERVICE_QUERY_STATUS, None, |svc| {
         let mut status: SERVICE_STATUS = unsafe { zeroed() };
         if unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } == 0 {
-            Err(format!(
-                "ControlService(STOP) failed (Win32 error {})",
-                unsafe { GetLastError() }
-            ))
-        } else {
-            Ok(())
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SERVICE_NOT_ACTIVE {
+                return Ok(());
+            }
+            return Err(format!("ControlService(STOP) failed (Win32 error {err})"));
         }
+        // Wait up to 5s for graceful SERVICE_STOPPED so upgrades never race file locks or crash-restart.
+        for _ in 0..50 {
+            if status.dwCurrentState == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if unsafe { QueryServiceStatus(svc, &mut status) } == 0 {
+                break;
+            }
+        }
+        Ok(())
     })
 }
 

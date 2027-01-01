@@ -3,7 +3,7 @@
 //! on restore, and support crash-safe rollback and automatic 30-day expiry cleanup.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
@@ -103,24 +103,6 @@ impl QuarantineVault {
         verdict: &Verdict,
     ) -> Result<QuarantineRecord, String> {
         ensure_safe_local_mutation_path(source)?;
-        let sym_meta = fs::symlink_metadata(source)
-            .map_err(|e| format!("Cannot inspect '{}': {e}", source.display()))?;
-        if sym_meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to quarantine symlink '{}'",
-                source.display()
-            ));
-        }
-        if !sym_meta.is_file() {
-            return Err(format!("'{}' is not a regular file", source.display()));
-        }
-        if sym_meta.len() > MAX_QUARANTINE_FILE_BYTES {
-            return Err(format!(
-                "File '{}' ({} bytes) exceeds quarantine limit ({MAX_QUARANTINE_FILE_BYTES} bytes)",
-                source.display(),
-                sym_meta.len()
-            ));
-        }
 
         // Prevent self-quarantining files already inside the vault (exact path-boundary check).
         let src_norm = normalize_path_str(&source.to_string_lossy());
@@ -129,8 +111,44 @@ impl QuarantineVault {
             return Err("Refusing to quarantine a file inside the vault directory".to_string());
         }
 
-        let plaintext = fs::read(source)
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT and verify metadata on the live handle to close
+        // symlink-swap and file-growth TOCTOU between check and read.
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let src_file = opts
+            .open(source)
+            .map_err(|e| format!("Failed to open '{}': {e}", source.display()))?;
+        let handle_meta = src_file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect '{}': {e}", source.display()))?;
+        if handle_meta.file_type().is_symlink() || !handle_meta.is_file() {
+            return Err(format!("Refusing to quarantine non-regular/symlink '{}'", source.display()));
+        }
+        if handle_meta.len() > MAX_QUARANTINE_FILE_BYTES {
+            return Err(format!(
+                "File '{}' ({} bytes) exceeds quarantine limit ({MAX_QUARANTINE_FILE_BYTES} bytes)",
+                source.display(),
+                handle_meta.len()
+            ));
+        }
+
+        let mut plaintext = Vec::with_capacity((handle_meta.len() as usize).min(4 * 1024 * 1024));
+        src_file
+            .take(MAX_QUARANTINE_FILE_BYTES + 1)
+            .read_to_end(&mut plaintext)
             .map_err(|e| format!("Failed to read '{}': {e}", source.display()))?;
+        if plaintext.len() as u64 > MAX_QUARANTINE_FILE_BYTES {
+            return Err(format!(
+                "File '{}' grew beyond quarantine limit ({MAX_QUARANTINE_FILE_BYTES} bytes)",
+                source.display()
+            ));
+        }
         let sha256 = sha256_bytes(&plaintext);
         let file_size = plaintext.len() as u64;
 

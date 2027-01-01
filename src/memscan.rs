@@ -403,8 +403,8 @@ fn inspect_modules_for_patching_and_hollowing(
             main_mod_base = Some(base);
         }
 
-        // Check watched System32 DLLs for non-shared (copy-on-write) .text code pages.
-        if mod_path.contains("\\system32\\")
+        // Check watched System32 AND SysWOW64 (32-bit WOW64) DLLs for copy-on-write .text patches.
+        if (mod_path.contains("\\system32\\") || mod_path.contains("\\syswow64\\"))
             && let Some(&(_, score)) = WATCHED_OS_DLLS.iter().find(|&&(d, _)| d == mod_name)
                 && let Some((text_rva, text_vsz)) = read_remote_text_section(proc_handle, base) {
                     let page_count = ((text_vsz as usize).saturating_add(4095) / 4096).min(512);
@@ -669,12 +669,14 @@ fn collect_thread_start_addresses(target_pid: u32) -> HashSet<usize> {
 }
 
 /// Detects MZ-stomped OR bootstrap-prefixed (Donut/sRDI/UDRL) reflective PEs (`PE\0\0` + valid
-/// COFF Machine/Sections/OptionalHeader magic) anywhere within the unbacked exec region buffer (up to 512 KiB).
+/// COFF Machine/Sections/OptionalHeader magic) at ANY byte alignment within the region buffer (up to 512 KiB).
 fn has_stomped_pe_header(buf: &[u8]) -> bool {
-    let max_off = buf.len().saturating_sub(28);
-    let mut off = 0x40usize;
-    while off <= max_off {
-        if &buf[off..off + 4] == b"PE\0\0" {
+    if buf.len() < 28 {
+        return false;
+    }
+    let max_off = buf.len() - 28;
+    for off in 0..=max_off {
+        if buf[off] == b'P' && &buf[off..off + 4] == b"PE\0\0" {
             let machine = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
             let num_sections = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
             let opt_sz = u16::from_le_bytes([buf[off + 20], buf[off + 21]]);
@@ -687,7 +689,6 @@ fn has_stomped_pe_header(buf: &[u8]) -> bool {
                 return true;
             }
         }
-        off += 4;
     }
     false
 }

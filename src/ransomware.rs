@@ -20,8 +20,8 @@ use crate::exclusions::normalize_path_str;
 use crate::pe::shannon_entropy;
 use crate::signatures::{hex_encode, sha256_bytes};
 use crate::util::{
-    ensure_safe_local_mutation_path, now_epoch_secs, to_wide_path, unique_temp_sibling,
-    wide_cstr_to_string, write_atomic_safe,
+    ensure_safe_local_mutation_path, now_epoch_secs, path_matches_prefix, to_wide_path,
+    unique_temp_sibling, wide_cstr_to_string, write_atomic_safe,
 };
 use crate::verdict::json_escape;
 
@@ -183,13 +183,31 @@ impl BackupVault {
         if ensure_safe_local_mutation_path(path).is_err() {
             return Ok(None);
         }
-        let Ok(meta) = fs::symlink_metadata(path) else {
+        // Open with FILE_FLAG_OPEN_REPARSE_POINT and cap read size to close symlink/growth TOCTOU.
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let Ok(file) = opts.open(path) else {
+            return Ok(None);
+        };
+        let Ok(meta) = file.metadata() else {
             return Ok(None);
         };
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > max_file_bytes {
             return Ok(None);
         }
-        let data = fs::read(path).map_err(|e| e.to_string())?;
+        let mut data = Vec::with_capacity((meta.len() as usize).min(2 * 1024 * 1024));
+        file.take(max_file_bytes.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.is_empty() || data.len() as u64 > max_file_bytes {
+            return Ok(None);
+        }
         let sha256 = sha256_bytes(&data);
         let entropy = shannon_entropy(&data);
         let blob_path = self.blob_path(&sha256);
@@ -291,11 +309,21 @@ impl BackupVault {
     /// Restores a single backed-up file if missing or modified (verifies SHA-256).
     pub fn restore_entry(&self, entry: &BackupEntry) -> Result<bool, String> {
         ensure_safe_local_mutation_path(&entry.original_path)?;
-        // Skip restore if file already exists with identical clean SHA-256.
-        if let Ok(existing) = fs::read(&entry.original_path)
-            && sha256_bytes(&existing) == entry.sha256 {
+        // Skip restore only if existing regular file matches exact size AND clean SHA-256 (OOM-safe).
+        if let Ok(meta) = fs::symlink_metadata(&entry.original_path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.len() == entry.file_size
+            && let Ok(f) = File::open(&entry.original_path)
+        {
+            let mut existing = Vec::with_capacity((entry.file_size as usize).min(4 * 1024 * 1024));
+            if f.take(entry.file_size.saturating_add(1)).read_to_end(&mut existing).is_ok()
+                && existing.len() as u64 == entry.file_size
+                && sha256_bytes(&existing) == entry.sha256
+            {
                 return Ok(false);
             }
+        }
         let blob_path = self.blob_path(&entry.sha256);
         let f = File::open(&blob_path)
             .map_err(|e| format!("Backup blob missing for '{}': {e}", entry.original_path.display()))?;
@@ -324,7 +352,7 @@ impl BackupVault {
         for entry in entries {
             if let Some(ref pref) = filter_norm {
                 let norm = normalize_path_str(&entry.original_path.to_string_lossy());
-                if norm != *pref && !norm.starts_with(&format!("{pref}\\")) {
+                if !path_matches_prefix(&norm, pref) {
                     continue;
                 }
             }
@@ -634,10 +662,7 @@ impl RansomwareGuard {
 }
 
 fn read_bounded_head(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let f = fs::File::open(path)?;
-    let mut buf = Vec::new();
-    f.take(limit).read_to_end(&mut buf)?;
-    Ok(buf)
+    crate::util::read_file_capped(path, limit, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,10 +694,11 @@ where
     let mut delete_hits: VecDeque<(Instant, PathBuf)> = VecDeque::new();
     let mut suspected_ransom_files: HashSet<PathBuf> = HashSet::new();
     // Tracks protected docs renamed to arbitrary unseen extensions (e.g. `doc.txt` -> `doc.txt.z9k3x1`)
-    // so rename-first-then-encrypt ransomware cannot evade baseline lookup or hardcoded extension lists.
-    let mut pending_rename_old: Option<(Instant, PathBuf, BackupEntry)> = None;
+    // using a bounded queue so concurrent/multi-threaded rename-first ransomware cannot drop matches.
+    let mut pending_renames: VecDeque<(Instant, PathBuf, BackupEntry)> = VecDeque::new();
     let mut renamed_targets: HashMap<String, (PathBuf, BackupEntry)> = HashMap::new();
     let mut enrolled_at: HashMap<String, Instant> = HashMap::new();
+    let mut live_enrolled_bytes: u64 = index.values().map(|e| e.file_size).sum();
     let mut last_rollback = Instant::now() - Duration::from_secs(60);
     let mut last_rollback_dirs: HashSet<String> = HashSet::new();
     let mut followup_rollback_at: Option<Instant> = None;
@@ -712,6 +738,12 @@ where
             delete_hits.pop_front();
         }
         recently_restored.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(2));
+        if enrolled_at.len() > 2048 {
+            enrolled_at.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+        }
+        while pending_renames.front().is_some_and(|(t, _, _)| now.duration_since(*t) > Duration::from_secs(2)) {
+            pending_renames.pop_front();
+        }
 
         let path = match &ev {
             FsRawEvent::Added(p)
@@ -781,20 +813,27 @@ where
         if let FsRawEvent::RenamedOld(ref old_p) = ev
             && let Some(entry) = index.get(&norm)
         {
-            pending_rename_old = Some((now, old_p.clone(), entry.clone()));
+            if pending_renames.len() >= 32 {
+                pending_renames.pop_front();
+            }
+            pending_renames.push_back((now, old_p.clone(), entry.clone()));
         }
         if let FsRawEvent::RenamedNew(ref new_p) = ev
-            && let Some((ts, old_p, old_entry)) = pending_rename_old.take()
-            && now.duration_since(ts) <= Duration::from_secs(2)
+            && !pending_renames.is_empty()
         {
-            let old_name = old_p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             let new_name = new_p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            let appended_ext = !old_name.is_empty()
-                && new_name.starts_with(&format!("{old_name}."))
-                && !new_name.ends_with(".tmp")
-                && !new_name.ends_with(".bak")
-                && !new_name.ends_with(".old");
-            if appended_ext {
+            let match_idx = pending_renames.iter().position(|(_, old_p, _)| {
+                let old_name = old_p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                old_p.parent() == new_p.parent()
+                    && !old_name.is_empty()
+                    && new_name.starts_with(&format!("{old_name}."))
+                    && !new_name.ends_with(".tmp")
+                    && !new_name.ends_with(".bak")
+                    && !new_name.ends_with(".old")
+            });
+            if let Some(idx) = match_idx
+                && let Some((_, old_p, old_entry)) = pending_renames.remove(idx)
+            {
                 if renamed_targets.len() > MAX_TRACKED_RANSOM_FILES {
                     renamed_targets.clear();
                 }
@@ -876,7 +915,9 @@ where
                         index.insert(norm, updated);
                     }
                 }
-            } else if is_protected_document(&path)
+            } else if index.len() < 8192
+                && live_enrolled_bytes < cfg.max_total_backup_bytes
+                && is_protected_document(&path)
                 && !is_canary_path(&path)
                 && !is_ransomware_extension(&path)
                 && {
@@ -902,6 +943,7 @@ where
                 && let Ok(Some(new_entry)) = vault.backup_file(&path, cfg.max_backup_file_bytes)
             {
                 stats.files_backed_up += 1;
+                live_enrolled_bytes = live_enrolled_bytes.saturating_add(new_entry.file_size);
                 enrolled_at.insert(norm.clone(), now);
                 index.insert(norm, new_entry);
             }
